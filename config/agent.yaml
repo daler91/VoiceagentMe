@@ -90,4 +90,13 @@ memory:
 code_word:                   # turned on by CODE_WORD in .env
   max_attempts: 2
 
+# Desktop mode: speaking for you in voice chats on your own account (docs/desktop.md)
+voice_chat:
+  trigger_names: []          # nicknames that wake it, besides your first and short name
+  follow_up_seconds: 20      # keeps listening this long after it's addressed
+  default_tier: contacts     # what a chat may hear, unless you pass --as
+  announce: ""               # e.g. "Hey, it's Alex's AI. Say my name if you need me."
+  label_speakers: true       # "person 1", "person 2" in what it hears
+  save_transcripts: false    # your friends' conversation isn't kept
+
 contacts_file: config/contacts.yaml

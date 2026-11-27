@@ -53,6 +53,7 @@ class CallSession:
         live: LiveContext | None = None,
         call_id: str | None = None,
         channel_can_transfer: bool = False,
+        voice_chat: bool = False,
         now: datetime | None = None,
     ):
         self.settings = settings
@@ -69,9 +70,12 @@ class CallSession:
         # verified mid-call, what they may now hear arrives as a tool result instead.
         view = kb.view(caller.tier)
         self.mode = view.mode
-        has_code_word = bool(live and live.code_word)
-        self.system_prompt = build_system_prompt(settings, view, code_word=has_code_word)
-        self.tools: list[ToolSpec] = tools_for(view.mode, calendar=bool(live and live.calendar), code_word=has_code_word)
+        self.voice_chat = voice_chat
+        has_code_word = bool(live and live.code_word) and not voice_chat
+        self.system_prompt = build_system_prompt(settings, view, code_word=has_code_word, voice_chat=voice_chat)
+        self.tools: list[ToolSpec] = tools_for(
+            view.mode, calendar=bool(live and live.calendar), code_word=has_code_word, voice_chat=voice_chat
+        )
         extra = live.lines_for(caller, self.now()) if live else []
         if caller.capped and has_code_word:
             extra.insert(0, "If they need more than this access level allows, you can ask for the code word and check it with verify_code_word.")
@@ -82,7 +86,9 @@ class CallSession:
             now=self.now(),
             extra=extra,
         )
-        self.greeting = build_greeting(settings, caller)
+        # A voice chat is already going when the agent joins: it only speaks up if you
+        # configured an announcement.
+        self.greeting = settings.voice_chat.announce.strip() if voice_chat else build_greeting(settings, caller)
 
         self.messages: list[TakenMessage] = []
         self.transcript: list[tuple[str, str]] = []
@@ -286,7 +292,7 @@ def transcript_from_messages(messages: list[dict[str, Any]]) -> list[tuple[str, 
         ]
         for text in parts:
             text = (text or "").strip()
-            if not text or text.startswith(("<call_context>", RETRIEVED_TAG)) or text == ".":
+            if not text or text.startswith(("<call_context>", RETRIEVED_TAG, "<overheard>")) or text == ".":
                 continue
             lines.append(("caller" if role == "user" else "agent", text))
     return lines

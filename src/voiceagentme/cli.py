@@ -1,4 +1,4 @@
-"""Command line: `voiceagentme ingest | inspect | chat | serve | status | messages | calendar`."""
+"""Command line: `voiceagentme ingest | inspect | chat | serve | desktop | status | messages | calendar`."""
 
 from __future__ import annotations
 
@@ -41,6 +41,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host")
     p.add_argument("--port", type=int)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("desktop", help="Speak for you in voice chats (Discord, etc.) through your own account (Windows)")
+    p.add_argument("--as", dest="as_tier", metavar="TIER", help="What the chat may hear: public, contacts, trusted (default: voice_chat.default_tier)")
+    p.add_argument("--no-auto", action="store_true", help="Start with auto-answer off: it only says what you type")
+    p.add_argument("--listen", metavar="DEVICE", help="Where you hear the chat (default: your default speakers or headphones)")
+    p.add_argument("--speak-into", metavar="DEVICE", default="CABLE Input", help="The virtual cable it speaks into (default: CABLE Input)")
+    p.add_argument("--server", metavar="URL", help="Use an agent running elsewhere (ws://host:8000/bridge/ws) instead of starting one")
+    p.add_argument("--port", type=int, default=8765, help="Port for the agent it starts (default 8765)")
+    p.add_argument("--list-devices", action="store_true", help="List playback devices and exit")
+    p.set_defaults(func=cmd_desktop)
 
     p = sub.add_parser("status", help="Show or set what the agent tells callers you're up to right now")
     p.add_argument("text", nargs="?", help='e.g. "Driving to Dallas, back tonight". Omit to show the current status.')
@@ -223,6 +233,62 @@ def _live(settings: Settings, contacts=None):
 
     book = contacts or ContactBook.load(settings.path(settings.contacts_file))
     return LiveContext(settings, contacts=lambda: book)
+
+
+def cmd_desktop(args, settings: Settings) -> None:
+    import asyncio
+    import os
+    import secrets
+
+    from .desktop.audio import AudioDeviceError, DesktopAudio
+    from .desktop.client import DesktopClient
+
+    if args.list_devices:
+        print("\n".join(DesktopAudio.devices()))
+        return
+    if settings.owner.name in ("", "Your Name") or settings.owner.first_name.lower() in ("you", "your"):
+        raise ConfigError("Set owner.name and owner.short_name in config/agent.yaml first: your name is what wakes the agent.")
+    tier = _caller_tier(args.as_tier) if args.as_tier else settings.voice_chat.default_tier
+    try:
+        audio = DesktopAudio(listen=args.listen, speak_into=args.speak_into)
+    except AudioDeviceError as e:
+        raise ConfigError(str(e)) from None
+
+    token = os.environ.get("BRIDGE_TOKEN", "").strip()
+    url = args.server
+    if not url:
+        if not token:  # a private agent on this computer: any token will do
+            token = secrets.token_urlsafe(24)
+            os.environ["BRIDGE_TOKEN"] = token
+        url = _start_local_agent(settings, args.port)
+    elif not token:
+        raise ConfigError("Set BRIDGE_TOKEN (the same one the agent uses) to connect to it.")
+
+    names = ", ".join(settings.voice_chat.names(settings.owner))
+    print(f"Hearing the chat from:  {audio.listen_name}")
+    print(f"Speaking into:          {audio.output_name}  (pick its CABLE Output as your mic in Discord)")
+    print(f"Wakes up on:            {names}   |   What the chat may hear: {tier.value}")
+    asyncio.run(DesktopClient(url, token, tier=tier.value, audio=audio, auto_answer=not args.no_auto).run())
+
+
+def _start_local_agent(settings: Settings, port: int) -> str:
+    """Run the agent server on this computer in a background thread."""
+    import threading
+    import time
+
+    import uvicorn
+
+    from .channels.server import create_app
+
+    server = uvicorn.Server(uvicorn.Config(create_app(settings), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, name="voiceagentme-agent", daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 60
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise ConfigError(f"The agent couldn't start on port {port}. Is something else using it? Try --port.")
+        time.sleep(0.1)
+    return f"ws://127.0.0.1:{port}/bridge/ws"
 
 
 def cmd_serve(args, settings: Settings) -> None:

@@ -59,10 +59,15 @@ def make_llm(settings: Settings, system_prompt: str) -> PersonaLLMService:
     )
 
 
-def make_stt(cfg: STTConfig) -> DeepgramSTTService:
+def make_stt(cfg: STTConfig, *, keyterms: list[str] | None = None, label_speakers: bool = False) -> DeepgramSTTService:
+    extra: dict = {}
+    if keyterms and cfg.model.startswith("nova-3"):
+        extra["keyterm"] = keyterms  # helps it hear your name right, which wakes the agent
+    if label_speakers:
+        extra.update(diarize=True, speaker_format="person {speaker_number}: {text}")
     return DeepgramSTTService(
         api_key=env("DEEPGRAM_API_KEY", "speech-to-text"),
-        settings=DeepgramSTTService.Settings(model=cfg.model, language=cfg.language),
+        settings=DeepgramSTTService.Settings(model=cfg.model, language=cfg.language, **extra),
     )
 
 

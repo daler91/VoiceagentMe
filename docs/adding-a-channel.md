@@ -37,6 +37,10 @@ One websocket per call, at `ws(s)://<agent>/bridge/ws`.
   everyone gets the lowest tier among them.
 - `channel: "web"` is special: it's for testing, and takes `"test_tier": "public" | "contacts" | "trusted"`
   instead of a caller.
+- `channel: "desktop"` is a group voice chat on your own account (`voiceagentme desktop`). It
+  takes `"tier"` and `"auto_answer"`, wakes on your name, and accepts `{"type": "say",
+  "text": ...}`, `{"type": "auto", "enabled": ...}` and `{"type": "interrupt"}`. It sends
+  `{"type": "transcript", "role": "chat" | "you", "text": ...}` lines back.
 
 A missing or wrong token, or a bad sample rate, closes the socket with code 1008 and a reason.
 

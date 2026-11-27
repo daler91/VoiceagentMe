@@ -205,6 +205,32 @@ class MemoryConfig(_Model):
     require_verified: bool = True
 
 
+class VoiceChatConfig(_Model):
+    # Speaking for you in group voice chats through your own account (`voiceagentme desktop`).
+    # It answers when someone says one of these names, plus your first name and short name.
+    trigger_names: list[str] = Field(default_factory=list)
+    # After it's addressed, how long it keeps listening for follow-ups without your name.
+    follow_up_seconds: float = 20.0
+    # What a voice chat may hear, unless you pick another with `--as`.
+    default_tier: TierField = Tier.CONTACTS
+    # Said once when it starts listening, e.g. "Hey, it's Alex's AI. Say my name if you
+    # need me." Empty = say nothing.
+    announce: str = ""
+    # Label speakers ("person 1", "person 2") with Deepgram's diarization, so the agent can
+    # follow who said what. It still can't know names.
+    label_speakers: bool = True
+    # Keep a transcript of each voice chat in data/calls. Off by default: it's your friends'
+    # conversation. Messages taken are recorded and pushed either way.
+    save_transcripts: bool = False
+
+    def names(self, owner: OwnerConfig) -> list[str]:
+        seen: dict[str, str] = {}
+        for name in [*self.trigger_names, owner.first_name, owner.name.split()[0]]:
+            if name and name.strip() and name.strip().lower() not in seen:
+                seen[name.strip().lower()] = name.strip()
+        return list(seen.values())
+
+
 class CodeWordConfig(_Model):
     # The code word itself goes in .env as CODE_WORD. Without it, this feature is off.
     max_attempts: int = 2
@@ -225,6 +251,7 @@ class Settings(_Model):
     calendar: CalendarConfig = Field(default_factory=CalendarConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     code_word: CodeWordConfig = Field(default_factory=CodeWordConfig)
+    voice_chat: VoiceChatConfig = Field(default_factory=VoiceChatConfig)
     contacts_file: Path = Path("config/contacts.yaml")
 
     # Project root that relative paths resolve against. Set by load_settings().

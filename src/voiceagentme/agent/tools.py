@@ -173,9 +173,15 @@ VERIFY_CODE_WORD = ToolSpec(
 )
 
 
-def tools_for(mode: Mode, *, calendar: bool = False, code_word: bool = False) -> list[ToolSpec]:
+def tools_for(mode: Mode, *, calendar: bool = False, code_word: bool = False, voice_chat: bool = False) -> list[ToolSpec]:
     """The tool list. It depends on the context mode and on which features are set up,
-    never on the individual caller, so it stays in the cached prompt prefix."""
+    never on the individual caller, so it stays in the cached prompt prefix.
+
+    In a group voice chat there's no call to end or transfer, and the tier is chosen by
+    you, so those tools and the code word are left out."""
+    if voice_chat:
+        tools = [TAKE_MESSAGE] + ([CHECK_CALENDAR] if calendar else [])
+        return ([LOOKUP_ABOUT_ME] if mode == "retrieval" else []) + tools
     tools = [TAKE_MESSAGE, END_CALL, TRANSFER_CALL]
     if mode == "retrieval":
         tools.insert(0, LOOKUP_ABOUT_ME)

@@ -11,6 +11,9 @@ and hands it to `run_call`. Everything after that is the same for all channels.
     tts                    your voice (Cartesia / ElevenLabs)
     transport.output()     audio back to the caller; handles barge-in
     assistant aggregator   records what was actually said into the context
+
+Group voice chats (desktop mode) add a few stages from groupchat.py: the agent only wakes
+on your name, keeps an overheard log for context, and can choose to stay [quiet].
 """
 
 from __future__ import annotations
@@ -39,12 +42,24 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.base_transport import BaseTransport
+from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import (
+    WakePhraseUserTurnStartStrategy,
+)
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from ..agent.notify import Notifier
 from ..agent.session import CallSession, ToolError, transcript_from_messages
 from ..config import Settings
 from ..logs import PREWARMING
+from .groupchat import (
+    ChatGate,
+    Overheard,
+    OverheardLog,
+    QuietFilter,
+    VoiceChatOptions,
+    last_utterance,
+)
 from .services import make_llm, make_stt, make_tts
 
 
@@ -62,7 +77,7 @@ class RetrievalInjector(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
-            utterance = _last_user_text(frame.context.get_messages())
+            utterance = last_utterance(frame.context.get_messages())
             if utterance and (note := self._session.retrieval_note(utterance)):
                 frame.context.add_message({"role": "user", "content": note})
         await self.push_frame(frame, direction)
@@ -147,8 +162,12 @@ async def run_call(
     *,
     audio_in_sample_rate: int,
     audio_out_sample_rate: int,
+    voice_chat: VoiceChatOptions | None = None,
 ) -> None:
-    stt = make_stt(settings.voice.stt)
+    if voice_chat:
+        stt = make_stt(settings.voice.stt, keyterms=voice_chat.names, label_speakers=settings.voice_chat.label_speakers)
+    else:
+        stt = make_stt(settings.voice.stt)
     tts = make_tts(settings.voice.tts)
     llm = make_llm(settings, session.system_prompt)
 
@@ -170,17 +189,33 @@ async def run_call(
 
     # The call context is the first message; the greeting is appended when it's spoken.
     context = LLMContext(messages=[{"role": "user", "content": session.call_context}], tools=tools)
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(
+    if voice_chat:
+        # Only your name starts a turn (then follow-ups, for a while), and there's no
+        # "are you still there?": silence in a group chat is normal.
+        user_params = LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(),
-            user_idle_timeout=settings.voice.idle_seconds,
-        ),
-    )
-    processors: list[FrameProcessor] = [transport.input(), stt, user_aggregator]
+            user_idle_timeout=0,
+            user_turn_strategies=UserTurnStrategies(
+                start=[WakePhraseUserTurnStartStrategy(phrases=voice_chat.names, timeout=voice_chat.follow_up_seconds)]
+            ),
+        )
+    else:
+        user_params = LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=settings.voice.idle_seconds)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+
+    overheard = Overheard()
+    processors: list[FrameProcessor] = [transport.input(), stt]
+    if voice_chat:
+        processors.append(OverheardLog(overheard))
+    processors.append(user_aggregator)
+    if voice_chat:
+        processors.append(ChatGate(overheard, voice_chat.controls, max_messages=voice_chat.max_messages))
     if session.mode == "retrieval" and settings.knowledge.auto_retrieve:
         processors.append(RetrievalInjector(session))
-    processors += [llm, tts, transport.output(), assistant_aggregator]
+    processors.append(llm)
+    if voice_chat:
+        processors.append(QuietFilter())
+    processors += [tts, transport.output(), assistant_aggregator]
 
     worker = PipelineWorker(
         Pipeline(processors),
@@ -199,7 +234,8 @@ async def run_call(
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
         logger.info(f"Call {session.id}: {session.caller.display} [{session.caller.tier.value}, {session.mode} mode]")
-        await worker.queue_frames([TTSSpeakFrame(session.greeting)])
+        if session.greeting:
+            await worker.queue_frames([TTSSpeakFrame(session.greeting)])
         if settings.llm.prewarm:
             _spawn(_prewarm(llm, session, tools))
 
@@ -237,16 +273,21 @@ async def run_call(
         session.outcome = "ended at the call time limit"
         await worker.queue_frames([TTSSpeakFrame("Hey, I've got to run. Talk to you later!"), EndWorkerFrame(reason="time_limit")])
 
-    limiter = asyncio.create_task(time_limit())
+    # A call has a time limit; a voice chat you're sitting in doesn't.
+    limiter = None if voice_chat else asyncio.create_task(time_limit())
     try:
         await runner.run()
     finally:
-        limiter.cancel()
+        if limiter:
+            limiter.cancel()
         session.finish(transcript_from_messages(_plain(context.get_messages())))
-        try:
-            await asyncio.to_thread(notifier.call_finished, session)
-        except Exception as e:
-            logger.exception(f"Couldn't write the record for call {session.id}: {e}")
+        if voice_chat and not settings.voice_chat.save_transcripts:
+            session.transcript = []  # your friends' conversation isn't kept...
+        if not (voice_chat and not session.transcript and not session.messages):  # ...unless a message was taken
+            try:
+                await asyncio.to_thread(notifier.call_finished, session)
+            except Exception as e:
+                logger.exception(f"Couldn't write the record for call {session.id}: {e}")
 
 
 _background_tasks: set[asyncio.Task] = set()
@@ -285,14 +326,3 @@ async def _prewarm(llm, session: CallSession, tools: ToolsSchema) -> None:
 
 def _plain(messages: list) -> list[dict]:
     return [m for m in messages if isinstance(m, dict)]
-
-
-def _last_user_text(messages: list) -> str:
-    for message in reversed(_plain(messages)):
-        if message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        return " ".join(p.get("text", "") for p in content or [] if isinstance(p, dict) and p.get("type") == "text")
-    return ""

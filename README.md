@@ -35,6 +35,9 @@ connect it to. It answers as you, using a context document you write about yours
 - **Handles calls.** Takes messages (urgent ones are pushed to you during the call),
   politely ends spam calls, and transfers genuinely urgent calls from people you allow.
   Every call gets a Markdown record with a transcript and summary.
+- **Talks for you in voice chats.** On Windows, desktop mode joins Discord (or any voice app)
+  as you: it listens through your headphones, answers when someone says your name, and
+  speaks what you type, through a virtual microphone on your own account.
 - **Connects to anything.** Phone calls come in through Twilio. Everything else (Discord,
   the browser test page, your next integration) speaks one small websocket protocol.
 
@@ -95,9 +98,12 @@ voiceagentme serve
    tier, and talk. Use headphones.
 2. **Phone.** Point a Twilio number at the server and, optionally, forward unanswered calls
    from your cell to it. See [docs/phone.md](docs/phone.md).
-3. **Discord.** Run the small Node bridge; it joins your "call me" voice channel whenever
-   someone's in it. See [docs/discord.md](docs/discord.md).
-4. **Anything else.** See [docs/adding-a-channel.md](docs/adding-a-channel.md).
+3. **Voice chats on your own account (Windows).** `voiceagentme desktop` speaks for you in
+   any Discord voice chat or call you're in, through a virtual microphone. See
+   [docs/desktop.md](docs/desktop.md).
+4. **A Discord "call me" channel.** A small Node bridge with its own bot account joins one
+   voice channel whenever someone's in it. See [docs/discord.md](docs/discord.md).
+5. **Anything else.** See [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 To sound like you, clone your voice in Cartesia or ElevenLabs and put the voice ID in
 `config/agent.yaml` under `voice.tts.voice_id`.
@@ -155,9 +161,10 @@ src/voiceagentme/
   voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm
   channels/                 FastAPI server: Twilio webhooks + media stream, audio bridge, /web page,
                             owner API (/owner/status, /owner/messages)
-  cli.py                    voiceagentme ingest | inspect | chat | serve | status | messages | calendar
+  cli.py                    voiceagentme ingest | inspect | chat | serve | desktop | status | messages | calendar
+  desktop/                  Windows client: headphone loopback in, virtual cable out, typing
 bridges/discord/            Node sidecar: Discord voice channel ⇄ audio bridge
-docs/                       architecture, live context, phone, Discord, adding a channel
+docs/                       architecture, live context, phone, desktop, Discord, adding a channel
 tests/                      offline tests (no API keys needed)
 ```
 
@@ -177,6 +184,6 @@ More in [docs/architecture.md](docs/architecture.md).
   which a stored transcript may count as. The agent never denies being an AI, and
   `policy.disclosure: upfront` adds it to the greeting. Check what applies where you and
   your callers live.
-- **Discord bots can't answer DM calls.** They join server voice channels, so the bridge
-  watches one channel you choose.
+- **Discord bots can't answer DM calls.** The Discord bridge's bot joins server voice
+  channels only. Desktop mode has no such limit, because it's you with a microphone.
 - **Tests run offline:** `pip install -e '.[voice,dev]' && pytest`.

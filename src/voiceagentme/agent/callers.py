@@ -257,3 +257,16 @@ def simulated_caller(tier: Tier, *, channel: str = "text", name: str | None = No
         name=name,
         verified=True,
     )
+
+
+def voice_chat_caller(tier: Tier) -> CallerIdentity:
+    """Everyone in a group voice chat you've joined on your own account (desktop mode).
+
+    Speakers can't be told apart in the mixed audio, so the tier is the one you choose.
+    """
+    return CallerIdentity(
+        channel="desktop",
+        tier=tier,
+        display="the people in a group voice chat you've joined on your own account (who's speaking isn't known)",
+        verified=False,
+    )

@@ -1,5 +1,9 @@
 # Discord calls
 
+> Want the agent to talk for you in voice chats you're already in, on your own account?
+> That's desktop mode: [desktop.md](desktop.md). This page is about a separate bot that
+> answers a dedicated "call me" channel.
+
 Discord bots can't take DM or group calls. They can join server voice channels, so the
 bridge watches one voice channel, your "call me" channel. When someone joins it, the bot
 hops in and connects them to your agent. When they leave, or the agent hangs up, it leaves.
