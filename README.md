@@ -26,6 +26,10 @@ connect it to. It answers as you, using a context document you write about yours
   (`public`, `contacts`, `trusted`, `private`). Every caller gets a tier from your contact list.
   The prompt for a call only contains what that caller may hear, so a stranger's call can't
   surface your family's details, however they ask.
+- **Knows what you're up to right now.** A status line you set from the terminal, Discord,
+  or a phone shortcut ("Driving to Dallas, back tonight"), your calendar (free/busy for
+  contacts, event names for family), and memory of each person's past calls and the
+  messages you haven't dealt with yet. All of it follows the same tiers.
 - **Speaks as you, honestly.** First person, your style, optionally your cloned voice. It
   never claims to be human: if someone sincerely asks, it says it's an AI version of you.
 - **Handles calls.** Takes messages (urgent ones are pushed to you during the call),
@@ -56,6 +60,26 @@ voiceagentme chat --as trusted    # what family hears
 
 `chat` prints token usage after each reply, so you can see the prompt cache working
 (`cached` should cover your whole persona prompt from the second turn on).
+
+## What's going on right now
+
+Your notes say who you are; live context says what's happening today. Details in
+[docs/live-context.md](docs/live-context.md).
+
+```bash
+voiceagentme status "Driving to Dallas, back tonight" --for 3h   # what callers hear you're doing
+voiceagentme status "In meetings all day" --tier public          # a vaguer line for strangers
+voiceagentme calendar                 # what each tier sees of your calendar (CALENDAR_ICS_URL)
+voiceagentme messages                 # messages callers left; --done <id> when handled
+```
+
+- **Calendar:** paste your calendar's secret iCal link into `.env` as `CALENDAR_ICS_URL`.
+  Strangers get nothing, contacts get busy times, family gets event names.
+- **Memory:** each person's recent calls and open messages carry over to their next call, on
+  any channel, as long as their identity is verified.
+- **Code word:** set `CODE_WORD` in `.env` and tell your family. When they call from an
+  unknown or unverified number, saying it unlocks their full access. The server checks it;
+  the AI never sees it.
 
 ## Real calls
 
@@ -126,12 +150,14 @@ config/contacts.yaml        your people (gitignored; start from contacts.example
 me/                         your context documents (gitignored except README + example)
 src/voiceagentme/
   knowledge/                load docs, split sections, tiers, chunk, BM25 search, distill, cache
-  agent/                    callers & tiers, persona prompt, tools, call session, records, text chat
+  agent/                    callers & tiers, persona prompt, tools, call session, records, text chat,
+                            live context: status, calendar, memory, code word
   voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm
-  channels/                 FastAPI server: Twilio webhooks + media stream, audio bridge, /web page
-  cli.py                    voiceagentme ingest | inspect | chat | serve
+  channels/                 FastAPI server: Twilio webhooks + media stream, audio bridge, /web page,
+                            owner API (/owner/status, /owner/messages)
+  cli.py                    voiceagentme ingest | inspect | chat | serve | status | messages | calendar
 bridges/discord/            Node sidecar: Discord voice channel ⇄ audio bridge
-docs/                       architecture, phone, Discord, adding a channel
+docs/                       architecture, live context, phone, Discord, adding a channel
 tests/                      offline tests (no API keys needed)
 ```
 
@@ -142,9 +168,10 @@ More in [docs/architecture.md](docs/architecture.md).
 ## Good to know
 
 - **Caller ID can be spoofed.** Phone callers whose number isn't carrier-verified
-  (STIR/SHAKEN "A") are capped at `phone.unverified_caller_max_tier` (default `contacts`).
-  Forwarded calls often lose verification, so read [docs/phone.md](docs/phone.md) before
-  relying on `trusted` over the phone. Discord identities are verified by Discord.
+  (STIR/SHAKEN "A") are capped at `phone.unverified_caller_max_tier` (default `contacts`),
+  and don't get their per-person instructions or call history until verified. Forwarded
+  calls often lose verification, so set a `CODE_WORD` for family (see
+  [docs/live-context.md](docs/live-context.md)). Discord identities are verified by Discord.
 - **Rules about AI calls and call records vary by place.** Some places require telling people
   they're talking to an AI, and some require everyone's consent before a call is recorded,
   which a stored transcript may count as. The agent never denies being an AI, and

@@ -62,9 +62,17 @@ the carrier verified the number (STIR/SHAKEN attestation "A", which Twilio passe
 `StirVerstat`). Otherwise the caller is capped at `phone.unverified_caller_max_tier`
 (`contacts` by default). The call record notes when that happened.
 
+Until they're verified, capped callers also don't get their per-person instructions from
+`contacts.yaml`, their call history, or transfers, since any of those could reveal
+something private to a spoofer.
+
 **Forwarded calls often lose that verification**, so with the defaults a family member
 calling your cell (and getting forwarded) will usually get `contacts` access. Your options:
 
+- **Set a code word (recommended).** Put `CODE_WORD` in `.env` and tell your family. When
+  their access is capped, the agent asks for it, the server checks it, and they get their
+  full access for the rest of the call. It also works when they call from a number you
+  don't know. See [live-context.md](live-context.md#the-code-word).
 - Keep the default. Family gets contacts-level answers over the phone; nothing sensitive
   depends on caller ID.
 - Have close family call the Twilio number directly, which is more likely to arrive verified.

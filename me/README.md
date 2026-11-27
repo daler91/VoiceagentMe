@@ -83,6 +83,10 @@ down, it will say it doesn't know. Useful things to include:
 Rules about one specific person ("if my brother calls, ask about his exams") work best in
 that person's `notes:` in `config/contacts.yaml`. They're shown only when that person calls.
 
+Things that change day to day (where you are, what you're doing this afternoon) don't
+belong here: set them with `voiceagentme status` instead, and connect your calendar. See
+[docs/live-context.md](../docs/live-context.md).
+
 ## Large documents
 
 There's no size limit. For each tier, if the allowed notes fit under

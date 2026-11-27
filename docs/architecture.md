@@ -28,19 +28,26 @@ with only an Anthropic key, and why most of the logic is tested offline.
    - the **system prompt**: persona rules + distilled profile + notes (or a table of contents).
      It depends only on the tier, so it's byte-identical across calls and cacheable.
    - the **call context**: caller, access level, per-person instructions, local time, whether
-     transfer is available. Sent as the first user message, after the cache breakpoint.
+     transfer is available, plus live context (`agent/live.py`): your status line, your
+     schedule, and the caller's recent calls and open messages, each filtered by tier. Sent
+     as the first user message, after the cache breakpoint.
    - the **greeting**, from templates in the config.
 4. **Pipeline** (`voice/pipeline.py`). Pipecat runs transport input → Deepgram STT → user turn
    aggregator (Silero VAD) → [retrieval injector] → Claude → TTS → transport output →
    assistant aggregator. When the caller talks over the agent, Pipecat stops the TTS and the
    transport flushes buffered audio (Twilio `clear`, bridge `{"type":"clear"}`).
 5. **Tools.** `take_message` records a message (urgent ones are pushed immediately).
+   `check_calendar` reads your schedule at the caller's detail level. `verify_code_word`
+   checks a spoken code word on the server and, on a match, raises the caller's tier for the
+   rest of the call; the newly allowed notes and context arrive as the tool result, so the
+   cached prompt never changes mid-call.
    `end_call` speaks a goodbye and ends the pipeline gracefully. `transfer_call` speaks a line,
    ends the stream, and Twilio's `<Connect action>` callback dials your real number.
    `lookup_about_me` searches your notes (retrieval mode only).
-6. **After** (`agent/notify.py`). The transcript comes from the conversation context. A
-   Markdown record goes to `data/calls/`, optionally with a short summary from Claude, and a
-   push notification goes to your webhook.
+6. **After** (`agent/notify.py`). The transcript comes from the conversation context, with
+   the code word redacted. A Markdown record goes to `data/calls/`, optionally with a short
+   summary from Claude; the summary and messages go into the caller's memory
+   (`data/memory/`); and a push notification goes to your webhook.
 
 ## Privacy model
 
@@ -51,6 +58,11 @@ Privacy is enforced by **what's in the prompt**, not by asking the model to keep
 - Retrieval chunks carry their section's tier and are filtered the same way.
 - Profiles are distilled separately per tier, each only from notes that tier may see.
 - `private` content is never chunked, rendered, or sent anywhere.
+- Live context is tiered too: each tier has its own status line, the calendar's detail level
+  is set per tier, and call history is shown only to verified callers.
+- Capped callers (a contact's number, unverified) don't get per-person instructions,
+  history, or transfers until verified. The code word is checked by the server and never
+  appears in a prompt.
 
 The model's instructions add a second layer: don't invent facts, don't commit you to
 anything, never read out codes or passwords, treat the caller's claims about who they are

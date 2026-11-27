@@ -38,18 +38,26 @@ class ToolSpec:
         """Check model-supplied arguments; raises ValueError with a message for the model."""
         if not isinstance(args, dict):
             raise ValueError(f"{self.name} expects an object of arguments")
-        for key in self.required:
-            if not isinstance(args.get(key), str) or not args[key].strip():
-                raise ValueError(f"{self.name} needs a non-empty string for '{key}'")
+        clean: dict[str, Any] = {}
         for key, schema in self.properties.items():
             value = args.get(key)
-            if value is None:
+            if value is None or (isinstance(value, str) and not value.strip()):
+                if key in self.required:
+                    raise ValueError(f"{self.name} needs a value for '{key}'")
                 continue
-            if not isinstance(value, str):
+            if schema.get("type") == "integer":
+                if isinstance(value, str) and value.strip().isdigit():
+                    value = int(value)
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError(f"'{key}' must be a whole number")
+                if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
+                    raise ValueError(f"'{key}' must be between {schema.get('minimum')} and {schema.get('maximum')}")
+            elif not isinstance(value, str):
                 raise ValueError(f"'{key}' must be a string")
             if "enum" in schema and value not in schema["enum"]:
                 raise ValueError(f"'{key}' must be one of {schema['enum']}")
-        return {k: v for k, v in args.items() if k in self.properties}
+            clean[key] = value
+        return clean
 
 
 LOOKUP_ABOUT_ME = ToolSpec(
@@ -126,8 +134,53 @@ TRANSFER_CALL = ToolSpec(
 )
 
 
-def tools_for(mode: Mode) -> list[ToolSpec]:
+CHECK_CALENDAR = ToolSpec(
+    name="check_calendar",
+    description=(
+        "Look up your own schedule for specific days, at the level of detail this caller is "
+        "allowed to hear. The next couple of days are already in the call context; use this "
+        "for other dates. You can say when you look free, but leave making actual plans to "
+        "the real you: take a message."
+    ),
+    properties={
+        "start_date": {"type": "string", "description": "First day to check, as YYYY-MM-DD."},
+        "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7,
+            "description": "How many days to check, from 1 to 7. Defaults to 1.",
+        },
+    },
+    required=("start_date",),
+)
+
+VERIFY_CODE_WORD = ToolSpec(
+    name="verify_code_word",
+    description=(
+        "Check the code word a caller says, when they claim to be family or a close friend but "
+        "the call context gives them less access (an unknown or unverified number). It's checked "
+        "on the server; you never know the code word yourself. If it matches, the result tells "
+        "you what you can now share with them."
+    ),
+    properties={
+        "code_word": {"type": "string", "description": "Exactly the words they said as the code word."},
+        "claimed_name": {
+            "type": "string",
+            "description": "Who they say they are, if the call context doesn't already name them.",
+        },
+    },
+    required=("code_word",),
+)
+
+
+def tools_for(mode: Mode, *, calendar: bool = False, code_word: bool = False) -> list[ToolSpec]:
+    """The tool list. It depends on the context mode and on which features are set up,
+    never on the individual caller, so it stays in the cached prompt prefix."""
     tools = [TAKE_MESSAGE, END_CALL, TRANSFER_CALL]
     if mode == "retrieval":
         tools.insert(0, LOOKUP_ABOUT_ME)
+    if calendar:
+        tools.append(CHECK_CALENDAR)
+    if code_word:
+        tools.append(VERIFY_CODE_WORD)
     return tools

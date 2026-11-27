@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -92,7 +92,7 @@ def test_call_context_and_greeting(settings, kb):
     book = ContactBook(CONTACTS)
     mom = book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A")
     when = datetime(2026, 11, 27, 21, 42, tzinfo=UTC)
-    session = CallSession(settings, kb, mom, transfer_available=True, now=when)
+    session = CallSession(settings, kb, mom, channel_can_transfer=True, now=when)
     assert session.greeting == "Hey Elena! What's up?"
     assert "Elena Rivera (your mom)" in session.call_context
     assert "Ask about her garden." in session.call_context
@@ -113,7 +113,7 @@ def test_upfront_disclosure_greeting(settings, kb):
 
 def test_tools_messages_and_transfer_rules(settings, kb):
     book = ContactBook(CONTACTS)
-    mom = CallSession(settings, kb, book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A"), transfer_available=True)
+    mom = CallSession(settings, kb, book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A"), channel_can_transfer=True)
     msg = mom.take_message({"message": "Call me about Sunday dinner", "urgency": "normal"})
     assert msg.caller_name == "Elena Rivera" and msg.callback_number == "+15551112222"
     with pytest.raises(ValueError):
@@ -121,10 +121,10 @@ def test_tools_messages_and_transfer_rules(settings, kb):
     assert mom.transfer({"reason": "urgent", "message_to_caller": "Hang on"}) == "Hang on"
     assert mom.transfer_to == "+15559990000"
 
-    coworker = CallSession(settings, kb, book.identify_phone("+15553334444"), transfer_available=True)
+    coworker = CallSession(settings, kb, book.identify_phone("+15553334444"), channel_can_transfer=True)
     with pytest.raises(ToolError):
         coworker.transfer({"reason": "urgent", "message_to_caller": "Hang on"})
-    discord = CallSession(settings, kb, book.identify_platform("discord", "123"), transfer_available=False)
+    discord = CallSession(settings, kb, book.identify_platform("discord", "123"), channel_can_transfer=False)
     assert "transfer_call" in [t.name for t in discord.tools]  # same tool list, so the prompt prefix caches
     with pytest.raises(ToolError):
         discord.transfer({"reason": "urgent", "message_to_caller": "Hang on"})

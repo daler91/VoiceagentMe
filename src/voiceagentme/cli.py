@@ -1,4 +1,4 @@
-"""Command line: `voiceagentme ingest | inspect | chat | serve`."""
+"""Command line: `voiceagentme ingest | inspect | chat | serve | status | messages | calendar`."""
 
 from __future__ import annotations
 
@@ -41,6 +41,23 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host")
     p.add_argument("--port", type=int)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("status", help="Show or set what the agent tells callers you're up to right now")
+    p.add_argument("text", nargs="?", help='e.g. "Driving to Dallas, back tonight". Omit to show the current status.')
+    when = p.add_mutually_exclusive_group()
+    when.add_argument("--for", dest="duration", metavar="DURATION", help="How long it lasts: 30m, 2h, 1d")
+    when.add_argument("--until", metavar="TIME", help="When it ends: 18:00, 6pm, tomorrow 9am")
+    p.add_argument("--tier", help="Who hears it: public, contacts, trusted (default: status.default_tier)")
+    p.add_argument("--clear", action="store_true", help="Clear the status (all tiers, or just --tier)")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("messages", help="List messages callers left that you haven't dealt with")
+    p.add_argument("--done", nargs="+", metavar="ID", help="Mark messages done by ID, or `all`")
+    p.set_defaults(func=cmd_messages)
+
+    p = sub.add_parser("calendar", help="Show what each kind of caller sees of your calendar")
+    p.add_argument("--days", type=int, default=2, help="How many days, starting today (default 2)")
+    p.set_defaults(func=cmd_calendar)
 
     args = parser.parse_args(argv)
     setup_logging("DEBUG" if args.verbose else "INFO")
@@ -123,8 +140,89 @@ def cmd_chat(args, settings: Settings) -> None:
         )
     else:
         caller = simulated_caller(_caller_tier(args.as_tier or "trusted"), channel="text")
-    session = CallSession(settings, kb, caller, transfer_available=caller.allow_transfer)
+    live = _live(settings, contacts)
+    if live.calendar:
+        live.calendar.refresh()
+    session = CallSession(settings, kb, caller, live=live, channel_can_transfer=True)
     main_loop(settings, session, record=args.record)
+
+
+def cmd_status(args, settings: Settings) -> None:
+    from datetime import UTC, datetime
+
+    from .agent.timefmt import parse_duration, parse_until
+
+    live = _live(settings)
+    now = datetime.now(UTC)
+    if args.clear:
+        tier = Tier.parse(args.tier) if args.tier else None
+        live.status.clear(tier)
+        print("Status cleared." if tier is None else f"Cleared the {tier.value} status line.")
+        return
+    if args.text:
+        tier = _caller_tier(args.tier) if args.tier else settings.status.default_tier
+        try:
+            expires = None
+            if args.duration:
+                expires = now + parse_duration(args.duration)
+            elif args.until:
+                expires = parse_until(args.until, live.tz, now)
+            live.status.set(args.text, tier, expires_at=expires, now=now)
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
+    lines = live.status.current(now)
+    if not lines:
+        print("No status set. Callers only know what's in your notes and calendar.")
+        return
+    for tier in CALLER_TIERS:
+        if tier in lines:
+            print(f"[{tier.value:8}] {lines[tier].describe(live.tz, now).removeprefix('Your current status ')}")
+    hears = {t.value: (live.status.for_caller(t, now).text if live.status.for_caller(t, now) else "(nothing)") for t in CALLER_TIERS}
+    print("What callers hear: " + "; ".join(f"{t}: {text}" for t, text in hears.items()))
+
+
+def cmd_messages(args, settings: Settings) -> None:
+    live = _live(settings)
+    if live.memory is None:
+        raise ConfigError("Memory is turned off (memory.enabled in config/agent.yaml).")
+    if args.done:
+        ids = None if args.done == ["all"] else args.done
+        count = live.memory.mark_done(ids)
+        print(f"Marked {count} message{'s' if count != 1 else ''} done.")
+        return
+    messages = live.memory.open_messages()
+    if not messages:
+        print("No open messages.")
+        return
+    for m in messages:
+        callback = f"  (call back: {m.callback})" if m.callback else ""
+        when = m.at.astimezone(live.tz).strftime("%a %b %d %H:%M")
+        print(f"{m.id}  {when}  [{m.urgency}] {m.caller}: {m.text}{callback}")
+    print("\nMark one done with: voiceagentme messages --done <id>   (or --done all)")
+
+
+def cmd_calendar(args, settings: Settings) -> None:
+    from datetime import UTC, datetime
+
+    live = _live(settings)
+    if live.calendar is None:
+        raise ConfigError("No calendar connected. Put your calendar's secret iCal link in .env as CALENDAR_ICS_URL.")
+    if not live.calendar.refresh() and live.calendar.last_error:
+        print(f"(Couldn't fetch everything, showing cached copies: {live.calendar.last_error})\n")
+    now = datetime.now(UTC)
+    for tier in CALLER_TIERS:
+        detail = live.calendar_detail(tier)
+        print(f"== {tier.value} callers ({detail}) ==")
+        print(live.calendar.describe(detail, now.astimezone(live.tz).date(), args.days, now))
+        print()
+
+
+def _live(settings: Settings, contacts=None):
+    from .agent.callers import ContactBook
+    from .agent.live import LiveContext
+
+    book = contacts or ContactBook.load(settings.path(settings.contacts_file))
+    return LiveContext(settings, contacts=lambda: book)
 
 
 def cmd_serve(args, settings: Settings) -> None:

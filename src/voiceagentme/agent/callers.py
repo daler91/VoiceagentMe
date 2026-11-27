@@ -8,6 +8,9 @@ Identity comes from the channel, never from what the caller says:
   - other bridge channels: the user ID the (token-holding) bridge client reports, matched
              against `ids: {channel: [...]}` in contacts.yaml.
   - groups:  several people in one voice channel get the lowest tier among them.
+
+A capped caller (a contact's number, but unverified) also doesn't get that contact's
+per-person notes or transfers until they're verified, for example with the code word.
 """
 
 from __future__ import annotations
@@ -77,10 +80,24 @@ class CallerIdentity:
     notes: str = ""
     allow_transfer: bool = False
     tier_note: str = ""  # why the tier was lowered, if it was
+    # Memory key: "contact:<name>" for contacts (shared across channels), else the
+    # number or platform ID. None for the owner, groups, and test callers.
+    key: str | None = None
+    # The tier this person would get if verified (set for contacts and the owner).
+    contact_tier: Tier | None = None
 
     @property
     def first_name(self) -> str | None:
         return self.name.split()[0] if self.name else None
+
+    @property
+    def capped(self) -> bool:
+        """A known person getting less than their usual tier because they're unverified."""
+        return self.contact_tier is not None and self.contact_tier.rank > self.tier.rank
+
+
+def contact_key(name: str) -> str:
+    return "contact:" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
 def normalize_phone(number: str | None) -> str:
@@ -140,16 +157,8 @@ class ContactBook:
         shown = phone or "a blocked number"
 
         if phone and phone in self._owner_phones:
-            identity = CallerIdentity(
-                channel="phone",
-                tier=Tier.TRUSTED,
-                display=f"you - this is your own number ({shown}), so it's probably the real you testing",
-                name=owner_name,
-                caller_id=phone,
-                verified=verified,
-                is_owner=True,
-                allow_transfer=False,
-            )
+            identity = self.identify_owner("phone", phone, owner_name=owner_name, verified=verified)
+            identity = replace(identity, display=f"you - this is your own number ({shown}), so it's probably the real you testing")
         elif phone and (contact := self._by_phone.get(phone)):
             identity = self._from_contact(contact, channel="phone", caller_id=phone, verified=verified)
         else:
@@ -159,6 +168,7 @@ class ContactBook:
                 display=f"unknown caller ({shown}), not in your contacts",
                 caller_id=phone or None,
                 verified=verified,
+                key=f"phone:{phone}" if phone else None,
             )
 
         if not verified and identity.tier.rank > unverified_max_tier.rank:
@@ -166,22 +176,16 @@ class ContactBook:
                 f"Caller ID matches but isn't carrier-verified, so this call gets "
                 f"{unverified_max_tier.value} access instead of {identity.tier.value}."
             )
-            identity = replace(identity, tier=unverified_max_tier, tier_note=note)
+            # Until they're verified, they also don't get the per-person notes or transfers.
+            identity = replace(identity, tier=unverified_max_tier, tier_note=note, notes="", allow_transfer=False)
         return identity
 
     def identify_platform(self, channel: str, user_id: str | None, display_name: str | None = None, *, owner_name: str = "you") -> CallerIdentity:
         uid = str(user_id) if user_id else ""
         label = display_name or (f"user {uid}" if uid else "someone")
         if uid and (channel, uid) in self._owner_platform:
-            return CallerIdentity(
-                channel=channel,
-                tier=Tier.TRUSTED,
-                display=f"you - this is your own {channel} account, so it's probably the real you testing",
-                name=owner_name,
-                caller_id=uid,
-                verified=True,
-                is_owner=True,
-            )
+            identity = self.identify_owner(channel, uid, owner_name=owner_name, verified=True)
+            return replace(identity, display=f"you - this is your own {channel} account, so it's probably the real you testing")
         if uid and (contact := self._by_platform.get((channel, uid))):
             return self._from_contact(contact, channel=channel, caller_id=uid, verified=True)
         return CallerIdentity(
@@ -190,6 +194,7 @@ class ContactBook:
             display=f"{channel} user \"{label}\", not in your contacts",
             caller_id=uid or None,
             verified=bool(uid),
+            key=f"{channel}:{uid}" if uid else None,
         )
 
     def identify_group(self, channel: str, members: list[tuple[str, str | None]], *, owner_name: str = "you") -> CallerIdentity:
@@ -207,10 +212,22 @@ class ContactBook:
             tier_note="Several people are on this call, so it uses the lowest access level among them.",
         )
 
-    def identify_contact(self, contact: Contact, *, channel: str) -> CallerIdentity:
-        """A specific contact on a given channel (used to simulate calls in the CLI)."""
-        caller_id = next(iter(contact.phones + contact.discord_ids), "")
+    def identify_contact(self, contact: Contact, *, channel: str, caller_id: str | None = None) -> CallerIdentity:
+        """A specific contact, treated as verified (CLI simulations, code-word checks)."""
+        caller_id = caller_id or next(iter(contact.phones + contact.discord_ids), "")
         return self._from_contact(contact, channel=channel, caller_id=caller_id, verified=True)
+
+    def identify_owner(self, channel: str, caller_id: str | None, *, owner_name: str, verified: bool) -> CallerIdentity:
+        return CallerIdentity(
+            channel=channel,
+            tier=Tier.TRUSTED,
+            display="you - the real you, probably testing",
+            name=owner_name,
+            caller_id=caller_id,
+            verified=verified,
+            is_owner=True,
+            contact_tier=Tier.TRUSTED,
+        )
 
     @staticmethod
     def _from_contact(contact: Contact, *, channel: str, caller_id: str, verified: bool) -> CallerIdentity:
@@ -225,6 +242,8 @@ class ContactBook:
             verified=verified,
             notes=contact.notes,
             allow_transfer=contact.allow_transfer,
+            key=contact_key(contact.name),
+            contact_tier=contact.tier,
         )
 
 

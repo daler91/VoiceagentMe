@@ -199,7 +199,7 @@ def _tools(settings, transfer=False, tier="trusted"):
 
     book = ContactBook.load(settings.root / "config" / "contacts.yaml")
     caller = book.identify_platform("discord", "42" if tier == "trusted" else "999")
-    session = CallSession(settings, KnowledgeBase.load(settings), caller, transfer_available=transfer)
+    session = CallSession(settings, KnowledgeBase.load(settings), caller, channel_can_transfer=transfer)
     return session, CallTools(session, Notifier(settings))
 
 
@@ -237,3 +237,68 @@ async def test_lookup_handler_searches_only_the_callers_tier(settings):
     params = FakeParams({"query": "partner Sam dog Biscuit"})
     await tools.lookup_about_me(params)
     assert "Biscuit" not in str(params.results[0][0])  # trusted-only, caller is public
+
+
+def test_owner_api_status_and_messages(settings, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "right")
+    monkeypatch.delenv("CODE_WORD", raising=False)
+    monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
+    (settings.root / "config" / "contacts.yaml").write_text("owner:\n  discord_ids: ['7']\ncontacts: []\n")
+    client = TestClient(server_module.create_app(settings))
+    auth = {"Authorization": "Bearer right"}
+
+    assert client.get("/owner/status").status_code == 401
+    assert client.get("/owner/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    set_trusted = client.post("/owner/status", json={"text": "At the hospital", "for": "2h", "tier": "family"}, headers=auth)
+    assert set_trusted.status_code == 200 and set_trusted.json()["tier"] == "trusted"
+    assert "until" in set_trusted.json()["described"]
+
+    # The Discord bridge forwards who ran /status; only the owner may.
+    stranger = {**auth, "X-Discord-User-Id": "999"}
+    assert client.post("/owner/status", json={"text": "hacked"}, headers=stranger).status_code == 403
+    assert client.get("/owner/status", headers=stranger).status_code == 403
+    owner = {**auth, "X-Discord-User-Id": "7"}
+    assert client.post("/owner/status", json={"text": "Busy today", "tier": "public"}, headers=owner).status_code == 200
+
+    lines = client.get("/owner/status", headers=auth).json()["lines"]
+    assert [(line["tier"], line["text"]) for line in lines] == [("public", "Busy today"), ("trusted", "At the hospital")]
+    assert client.post("/owner/status", json={"text": "x", "for": "soonish"}, headers=auth).status_code == 400
+    assert client.delete("/owner/status?tier=public", headers=auth).json()["cleared"] == 1
+    assert client.delete("/owner/status", headers=auth).json()["cleared"] == 1
+
+    assert client.get("/owner/messages", headers=auth).json() == {"messages": []}
+    assert client.post("/owner/messages/done", json={}, headers=auth).status_code == 400
+    assert client.post("/owner/messages/done", json={"all": True}, headers=auth).json()["marked"] == 0
+
+
+async def test_code_word_and_calendar_handlers(settings, monkeypatch):
+    from voiceagentme.agent import CallSession, ContactBook, Notifier
+    from voiceagentme.agent.live import LiveContext
+    from voiceagentme.knowledge import KnowledgeBase, Tier
+    from voiceagentme.voice.pipeline import CallTools
+
+    monkeypatch.setenv("CODE_WORD", "blue pineapple")
+    monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
+    (settings.root / "config" / "contacts.yaml").write_text(
+        "contacts:\n  - name: Elena Rivera\n    tier: trusted\n    phones: ['+15551112222']\n"
+    )
+    book = ContactBook.load(settings.root / "config" / "contacts.yaml")
+    live = LiveContext(settings, contacts=lambda: book)
+    caller = book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-C")
+    session = CallSession(settings, KnowledgeBase.load(settings), caller, live=live)
+    tools = CallTools(session, Notifier(settings))
+    assert "verify_code_word" in [t.name for t in session.tools]
+    assert "verify_code_word" in tools.handlers() and "check_calendar" in tools.handlers()
+
+    wrong = FakeParams({"code_word": "red apple"})
+    await tools.verify_code_word(wrong)
+    assert "not the code word" in wrong.results[0][0]
+
+    right = FakeParams({"code_word": "Blue pineapple"})
+    await tools.verify_code_word(right)
+    assert right.results[0][0].startswith("Verified") and session.caller.tier is Tier.TRUSTED
+
+    no_calendar = FakeParams({"start_date": "2026-12-01"})
+    await tools.check_calendar(no_calendar)  # not a declared tool without a calendar
+    assert "error" in no_calendar.results[0][0]

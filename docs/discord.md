@@ -18,8 +18,9 @@ Discord libraries can send DAVE audio but don't reliably receive it yet.
 1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) →
    **New Application** → **Bot** → **Reset Token**. Copy the token into `.env` as
    `DISCORD_BOT_TOKEN`. No privileged intents are needed.
-2. **OAuth2 → URL Generator**: scope `bot`; permissions **View Channels**, **Connect**,
-   **Speak**. Open the generated URL and add the bot to your server.
+2. **OAuth2 → URL Generator**: scopes `bot` and `applications.commands` (for `/status`);
+   permissions **View Channels**, **Connect**, **Speak**. Open the generated URL and add the
+   bot to your server.
 
 ## 2. Pick the channel
 
@@ -48,6 +49,18 @@ cd bridges/discord && npm install && npm start        # terminal 2 (Node 22.12+)
 
 The bridge reads the repo-root `.env`. If the agent runs on another machine, set
 `AGENT_BRIDGE_URL=wss://your-host/bridge/ws`. Both sides need the same `BRIDGE_TOKEN`.
+
+## Setting your status from Discord
+
+The bridge registers a `/status` command in your server:
+
+- `/status set text: Driving to Dallas, back tonight  for: 3h  tier: Your contacts`
+- `/status show` and `/status clear`
+
+Replies are visible only to you, and only you can use the command: the agent checks your
+Discord ID against `owner.discord_ids` in `contacts.yaml`. If the command doesn't show up,
+re-invite the bot with the `applications.commands` scope. More about status in
+[live-context.md](live-context.md#status).
 
 ## How it behaves
 

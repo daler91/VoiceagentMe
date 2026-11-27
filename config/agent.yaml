@@ -66,4 +66,28 @@ notify:
   push_on: known_or_messages
   summarize: true
 
+# Live context: see docs/live-context.md
+status:
+  file: data/status.json     # set with `voiceagentme status`, Discord /status, or POST /owner/status
+  default_tier: contacts
+
+calendar:                    # turned on by CALENDAR_ICS_URL in .env
+  context_days: 2            # today + tomorrow go into every call
+  lookahead_days: 14         # how far ahead check_calendar can look
+  refresh_minutes: 10
+  detail:                    # none | free_busy | titles
+    public: none
+    contacts: free_busy
+    trusted: titles
+
+memory:
+  enabled: true
+  dir: data/memory
+  max_calls: 5               # recent calls shown to the agent per caller
+  days: 30
+  require_verified: true     # no history for spoofable caller IDs
+
+code_word:                   # turned on by CODE_WORD in .env
+  max_attempts: 2
+
 contacts_file: config/contacts.yaml

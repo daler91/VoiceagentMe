@@ -122,7 +122,7 @@ class BridgeChannel:
         except ValueError as e:
             await _close(websocket, str(e))
             return
-        session = CallSession(self.ctx.settings, self.ctx.knowledge.get(), caller, transfer_available=False)
+        session = CallSession(self.ctx.settings, self.ctx.knowledge.get(), caller, live=self.ctx.live)
         transport = FastAPIWebsocketTransport(
             websocket=websocket,
             params=FastAPIWebsocketParams(

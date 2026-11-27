@@ -16,6 +16,9 @@ dependencies = [
   "pyyaml>=6",
   "python-dotenv>=1",
   "loguru>=0.7",
+  # Calendar: reading your private iCal link, including recurring events.
+  "icalendar>=6",
+  "recurring-ical-events>=3",
 ]
 
 [project.optional-dependencies]

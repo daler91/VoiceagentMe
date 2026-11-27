@@ -39,6 +39,11 @@ class Notifier:
         if self.settings.notify.summarize and session.transcript:
             summary = self._summarize(session)
         path = self._write_record(session, summary)
+        if session.live and session.live.memory:
+            try:
+                session.live.memory.remember(session, summary)
+            except Exception as e:
+                logger.warning(f"Couldn't save call {session.id} to memory: {e}")
         if self._should_push(session):
             self._push(_title(session), _push_body(session, summary, path))
         return path
@@ -62,8 +67,12 @@ class Notifier:
             f"- Access level: {session.caller.tier.value}" + (f" ({session.caller.tier_note})" if session.caller.tier_note else ""),
             f"- Duration: {session.duration_seconds // 60}m {session.duration_seconds % 60}s",
             f"- Outcome: {session.outcome}",
-            "",
         ]
+        if session.verified_by_code_word:
+            lines.append("- Code word: verified")
+        elif session.code_word_failures:
+            lines.append(f"- Code word: {session.code_word_failures} wrong attempt(s)")
+        lines.append("")
         if summary:
             lines += ["## Summary", "", summary, ""]
         if session.messages:
@@ -116,6 +125,8 @@ class Notifier:
     # --- push --------------------------------------------------------------------------
 
     def _should_push(self, session: CallSession) -> bool:
+        if session.code_word_failures and not session.verified_by_code_word:
+            return True  # someone tried the code word and got it wrong: always worth knowing
         rule = self.settings.notify.push_on
         if rule == "all":
             return True
@@ -152,6 +163,8 @@ def _title(session: CallSession) -> str:
 
 def _push_body(session: CallSession, summary: str | None, path: Path) -> str:
     parts = []
+    if session.code_word_failures and not session.verified_by_code_word:
+        parts.append(f"Warning: the caller got the code word wrong {session.code_word_failures} time(s).")
     if summary:
         parts.append(summary)
     for m in session.messages:

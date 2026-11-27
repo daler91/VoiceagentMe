@@ -10,6 +10,10 @@
 // stream, and send 20 ms frames to the agent. The agent's audio comes back as mono PCM
 // and is played into the channel. {"type":"clear"} from the agent (the caller talked
 // over it) drops whatever hasn't played yet.
+//
+// It also registers a /status command in your server, so you can tell the agent what
+// you're up to ("/status set text: Driving to Dallas for: 3h"). Only you can use it:
+// the agent checks your Discord ID against owner.discord_ids in contacts.yaml.
 
 import { dirname, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -26,7 +30,7 @@ import {
   getVoiceConnection,
   joinVoiceChannel,
 } from "@discordjs/voice";
-import { Client, Events, GatewayIntentBits } from "discord.js";
+import { Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder } from "discord.js";
 import dotenv from "dotenv";
 import prism from "prism-media";
 import WebSocket from "ws";
@@ -209,10 +213,94 @@ function reconcile() {
   }, 750);
 }
 
+// --- /status: tell the agent what you're up to --------------------------------------
+
+const statusCommand = new SlashCommandBuilder()
+  .setName("status")
+  .setDescription("What your agent tells callers you're up to right now")
+  .addSubcommand((sub) =>
+    sub
+      .setName("set")
+      .setDescription("Set your status")
+      .addStringOption((o) => o.setName("text").setDescription("e.g. Driving to Dallas, back tonight").setRequired(true))
+      .addStringOption((o) => o.setName("for").setDescription("How long it lasts: 30m, 2h, 1d"))
+      .addStringOption((o) =>
+        o
+          .setName("tier")
+          .setDescription("Who hears it (default: your contacts)")
+          .addChoices(
+            { name: "Everyone, including unknown callers", value: "public" },
+            { name: "Your contacts", value: "contacts" },
+            { name: "Family and close friends", value: "trusted" },
+          ),
+      ),
+  )
+  .addSubcommand((sub) => sub.setName("show").setDescription("Show your current status"))
+  .addSubcommand((sub) => sub.setName("clear").setDescription("Clear your status"));
+
+// The agent's HTTP address, from its websocket address: ws://host:8000/bridge/ws -> http://host:8000
+const agentHttp = (() => {
+  const url = new URL(config.agentUrl);
+  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  return url.origin;
+})();
+
+async function ownerApi(method, path, discordUserId, body) {
+  const response = await fetch(agentHttp + path, {
+    method,
+    headers: {
+      Authorization: `Bearer ${config.bridgeToken}`,
+      "Content-Type": "application/json",
+      "X-Discord-User-Id": discordUserId,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || `the agent answered ${response.status}`);
+  return data;
+}
+
+async function handleStatus(interaction) {
+  const sub = interaction.options.getSubcommand();
+  let content;
+  if (sub === "set") {
+    const body = { text: interaction.options.getString("text", true) };
+    const duration = interaction.options.getString("for");
+    const tier = interaction.options.getString("tier");
+    if (duration) body.for = duration;
+    if (tier) body.tier = tier;
+    const result = await ownerApi("POST", "/owner/status", interaction.user.id, body);
+    content = `Set for ${result.tier} callers. ${result.described}`;
+  } else if (sub === "clear") {
+    await ownerApi("DELETE", "/owner/status", interaction.user.id);
+    content = "Status cleared.";
+  } else {
+    const { lines } = await ownerApi("GET", "/owner/status", interaction.user.id);
+    content = lines.length ? lines.map((l) => `**${l.tier}**: ${l.described}`).join("\n") : "No status set.";
+  }
+  await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+}
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== "status") return;
+  try {
+    await handleStatus(interaction);
+  } catch (err) {
+    const content = `Couldn't do that: ${err.message}`;
+    if (interaction.replied || interaction.deferred) await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+    else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+  }
+});
+
 client.once(Events.ClientReady, async () => {
   log(`Logged in as ${client.user.tag}. Watching voice channel ${config.channelId}.`);
   const guild = await client.guilds.fetch(config.guildId);
   await guild.channels.fetch(config.channelId);
+  try {
+    await guild.commands.set([statusCommand.toJSON()]);
+  } catch (err) {
+    log(`Couldn't register /status (${err.message}). Re-invite the bot with the applications.commands scope.`);
+  }
   reconcile();
 });
 

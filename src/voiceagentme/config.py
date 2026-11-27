@@ -165,6 +165,51 @@ class NotifyConfig(_Model):
     summarize: bool = True
 
 
+class StatusConfig(_Model):
+    # Your live status lines ("Driving to Dallas, back tonight"). See docs/live-context.md.
+    file: Path = Path("data/status.json")
+    # Who hears a status line when you don't say.
+    default_tier: TierField = Tier.CONTACTS
+
+
+CalendarDetail = Literal["none", "free_busy", "titles"]
+
+
+class CalendarDetailConfig(_Model):
+    # none: nothing. free_busy: busy times only. titles: event names too
+    # (events you mark private in your calendar always show as just "busy").
+    public: CalendarDetail = "none"
+    contacts: CalendarDetail = "free_busy"
+    trusted: CalendarDetail = "titles"
+
+
+class CalendarConfig(_Model):
+    # The calendar itself is the secret iCal address in .env: CALENDAR_ICS_URL
+    # (comma-separate several). Without it, the calendar features are off.
+    lookahead_days: int = 14
+    # Days of schedule put in every call's context (today and tomorrow by default).
+    # The agent can look further ahead with its check_calendar tool.
+    context_days: int = 2
+    refresh_minutes: int = 10
+    detail: CalendarDetailConfig = Field(default_factory=CalendarDetailConfig)
+
+
+class MemoryConfig(_Model):
+    # Remember each caller's recent calls and the messages they left that are still open.
+    enabled: bool = True
+    dir: Path = Path("data/memory")
+    max_calls: int = 5
+    days: int = 30
+    # Only show history when the caller's identity is verified (Discord, carrier-verified
+    # caller ID, or the code word), so a spoofed number can't hear someone else's calls.
+    require_verified: bool = True
+
+
+class CodeWordConfig(_Model):
+    # The code word itself goes in .env as CODE_WORD. Without it, this feature is off.
+    max_attempts: int = 2
+
+
 class Settings(_Model):
     owner: OwnerConfig = Field(default_factory=OwnerConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -176,6 +221,10 @@ class Settings(_Model):
     bridge: BridgeConfig = Field(default_factory=BridgeConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    status: StatusConfig = Field(default_factory=StatusConfig)
+    calendar: CalendarConfig = Field(default_factory=CalendarConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    code_word: CodeWordConfig = Field(default_factory=CodeWordConfig)
     contacts_file: Path = Path("config/contacts.yaml")
 
     # Project root that relative paths resolve against. Set by load_settings().

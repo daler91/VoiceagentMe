@@ -123,8 +123,9 @@ class TwilioChannel:
             settings,
             self.ctx.knowledge.get(),
             caller,
+            live=self.ctx.live,
             call_id=pending.call_sid,
-            transfer_available=caller.allow_transfer,
+            channel_can_transfer=True,
         )
         self._sessions[pending.call_sid] = session
 

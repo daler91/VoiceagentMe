@@ -142,7 +142,8 @@ class TextChat:
 
     def _run_tool(self, name: str, args) -> tuple[str, bool]:
         s = self.session
-        print(f"{DIM}  [tool: {name} {json.dumps(args, ensure_ascii=False)}]{RESET}")
+        shown = {**args, "code_word": "***"} if isinstance(args, dict) and "code_word" in args else args
+        print(f"{DIM}  [tool: {name} {json.dumps(shown, ensure_ascii=False)}]{RESET}")
         if name == "lookup_about_me":
             query = s.tool(name).validate(args)["query"]
             return s.lookup(query), False
@@ -160,6 +161,13 @@ class TextChat:
             print(f"them> {line}")
             print(f"{DIM}  [would transfer to {s.transfer_to}; ending the chat]{RESET}")
             return "Transferring.", True
+        if name == "check_calendar":
+            return s.check_calendar(args), False
+        if name == "verify_code_word":
+            result = s.verify_code_word(args)
+            if s.verified_by_code_word:
+                print(f"{DIM}  [verified: access is now {s.caller.tier.value}]{RESET}")
+            return result, False
         raise ToolError(f"Unknown tool {name}")
 
     def _wrap_up(self) -> None:

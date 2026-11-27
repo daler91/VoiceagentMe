@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
-from typing import Any
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
+from ..knowledge.chunking import estimate_tokens
+from ..knowledge.sections import render_sections
 from ..knowledge.store import KnowledgeBase
-from .callers import CallerIdentity
-from .prompt import build_call_context, build_greeting, build_system_prompt
+from ..knowledge.tiers import Tier
+from .callers import STIR_VERIFIED, CallerIdentity
+from .prompt import (
+    TIER_MEANING,
+    build_call_context,
+    build_greeting,
+    build_system_prompt,
+)
 from .tools import ToolSpec, tools_for
 
+if TYPE_CHECKING:
+    from .live import LiveContext
+
 RETRIEVED_TAG = "<retrieved_notes>"
+# Newly allowed notes sent in a code-word upgrade, at most. Beyond this the agent gets the
+# distilled profile for the new tier instead.
+UPGRADE_NOTES_BUDGET = 20_000
 
 
 class ToolError(Exception):
@@ -36,30 +50,54 @@ class CallSession:
         kb: KnowledgeBase,
         caller: CallerIdentity,
         *,
+        live: LiveContext | None = None,
         call_id: str | None = None,
-        transfer_available: bool = False,
+        channel_can_transfer: bool = False,
         now: datetime | None = None,
     ):
         self.settings = settings
         self.kb = kb
         self.caller = caller
+        self.live = live
         self.id = call_id or uuid.uuid4().hex[:12]
         self.started_at = datetime.now(UTC)
         self.ended_at: datetime | None = None
+        self._clock = now  # tests pin "now"; real calls use the wall clock
+        self.channel_can_transfer = channel_can_transfer
 
+        # The prompt is fixed for the whole call (it's the cached part). If the caller is
+        # verified mid-call, what they may now hear arrives as a tool result instead.
         view = kb.view(caller.tier)
         self.mode = view.mode
-        self.system_prompt = build_system_prompt(settings, view)
-        self.tools: list[ToolSpec] = tools_for(view.mode)
-        self.transfer_available = transfer_available and bool(settings.owner.transfer_number)
-        self.call_context = build_call_context(settings, caller, transfer_available=self.transfer_available, now=now)
+        has_code_word = bool(live and live.code_word)
+        self.system_prompt = build_system_prompt(settings, view, code_word=has_code_word)
+        self.tools: list[ToolSpec] = tools_for(view.mode, calendar=bool(live and live.calendar), code_word=has_code_word)
+        extra = live.lines_for(caller, self.now()) if live else []
+        if caller.capped and has_code_word:
+            extra.insert(0, "If they need more than this access level allows, you can ask for the code word and check it with verify_code_word.")
+        self.call_context = build_call_context(
+            settings,
+            caller,
+            transfer_available=self.transfer_available,
+            now=self.now(),
+            extra=extra,
+        )
         self.greeting = build_greeting(settings, caller)
 
         self.messages: list[TakenMessage] = []
         self.transcript: list[tuple[str, str]] = []
         self.outcome = "caller hung up"
         self.transfer_to: str | None = None
+        self.code_word_failures = 0
+        self.verified_by_code_word = False
         self._injected_chunks: set[int] = set()
+
+    def now(self) -> datetime:
+        return self._clock or datetime.now(UTC)
+
+    @property
+    def transfer_available(self) -> bool:
+        return self.channel_can_transfer and bool(self.settings.owner.transfer_number) and self.caller.allow_transfer
 
     def tool(self, name: str) -> ToolSpec:
         for spec in self.tools:
@@ -112,7 +150,7 @@ class CallSession:
     def transfer(self, args: dict[str, Any]) -> str:
         """Returns the line to say before transferring. Raises ToolError if not allowed."""
         args = self.tool("transfer_call").validate(args)
-        if not self.transfer_available:
+        if not (self.channel_can_transfer and self.settings.owner.transfer_number):
             raise ToolError("Transfer isn't available on this call. Offer to take a message instead.")
         if not self.caller.allow_transfer:
             raise ToolError("This caller can't be transferred. Take a message and mark it urgent if it is.")
@@ -120,8 +158,110 @@ class CallSession:
         self.outcome = f"transferred to the real you ({args['reason'].strip()})"
         return args["message_to_caller"].strip()
 
+    def check_calendar(self, args: dict[str, Any]) -> str:
+        args = self.tool("check_calendar").validate(args)
+        if not self.live or not self.live.calendar:
+            raise ToolError("Your calendar isn't connected.")
+        detail = self.live.calendar_detail(self.caller.tier)
+        try:
+            return self.live.calendar.check(detail, args["start_date"], int(args.get("days") or 1), self.now())
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+
+    def verify_code_word(self, args: dict[str, Any]) -> str:
+        """Check a spoken code word on the server and, if it matches, raise the caller's tier."""
+        from .live import code_word_matches
+
+        args = self.tool("verify_code_word").validate(args)
+        if not self.live or not self.live.code_word:
+            raise ToolError("There's no code word set up.")
+        limit = self.settings.code_word.max_attempts
+        if self.code_word_failures >= limit:
+            raise ToolError("Too many wrong tries on this call. Don't ask again; offer to take a message.")
+        if not code_word_matches(args["code_word"], self.live.code_word):
+            self.code_word_failures += 1
+            left = limit - self.code_word_failures
+            more = f"They can try {left} more time{'s' if left != 1 else ''}." if left else "Don't ask again."
+            return f"That's not the code word. Don't reveal anything more. {more}"
+
+        target = self._verified_identity(args.get("claimed_name", ""))
+        if target is not None and target.tier.rank <= self.caller.tier.rank:
+            target = None  # verification only ever raises access
+        if target is None:
+            return (
+                "The code word is right, but there's nobody by that name who gets more access, so keep "
+                "the current access level. If you don't know who they are, ask their name and check again."
+            )
+        old_tier = self.caller.tier
+        self.caller = target
+        self.verified_by_code_word = True
+        return self._upgrade_briefing(old_tier)
+
+    def _verified_identity(self, claimed_name: str) -> CallerIdentity | None:
+        assert self.live is not None
+        contacts = self.live.contacts()
+        owner = self.settings.owner
+        note = "Verified with the code word."
+        if self.caller.capped:  # their number matched a contact; the code word proves it's them
+            if self.caller.is_owner:
+                identity = contacts.identify_owner(self.caller.channel, self.caller.caller_id, owner_name=owner.first_name, verified=True)
+            else:
+                identity = contacts.identify_phone(self.caller.caller_id, stir_verstat=STIR_VERIFIED, owner_name=owner.first_name)
+            return replace(identity, channel=self.caller.channel, verified=True, tier_note=note)
+
+        name = claimed_name.strip()
+        if not name:
+            return None
+        calling_from = self.caller.caller_id or "an unknown number"
+        if name.lower() in (owner.name.lower(), owner.first_name.lower()):
+            identity = contacts.identify_owner(self.caller.channel, self.caller.caller_id, owner_name=owner.first_name, verified=True)
+            return replace(identity, display=f"you, calling from {calling_from}", tier_note=note)
+        contact = contacts.find_by_name(name)
+        if contact is None or contact.tier.rank <= self.caller.tier.rank:
+            return None
+        identity = contacts.identify_contact(contact, channel=self.caller.channel, caller_id=self.caller.caller_id)
+        return replace(identity, display=f"{identity.display}, calling from {calling_from}", tier_note=note)
+
+    def _upgrade_briefing(self, old_tier: Tier) -> str:
+        """Everything the newly verified caller may hear that the original prompt left out."""
+        new_tier = self.caller.tier
+        now = self.now()
+        parts = [f"Verified: this is {self.caller.display}. Access level is now {TIER_MEANING[new_tier]}."]
+        if self.caller.notes:
+            parts.append(f"Your instructions for calls from this person: {self.caller.notes}")
+        if self.transfer_available:
+            parts.append("Transfer to the real you is now available for genuinely urgent matters.")
+
+        newly_visible = [s for s in self.kb.sections if new_tier.can_see(s.tier) and not old_tier.can_see(s.tier)]
+        notes = render_sections(newly_visible, new_tier)
+        profile = self.kb.view(new_tier).profile.strip()
+        if notes and self.mode == "full" and estimate_tokens(notes) <= UPGRADE_NOTES_BUDGET:
+            parts.append(f"Notes you can now share with them:\n<notes>\n{notes}\n</notes>")
+        elif profile:
+            tail = (
+                "Your searches and excerpts now cover everything they may hear."
+                if self.mode == "retrieval"
+                else "Not every detail is available on this call; offer to follow up on anything you don't know."
+            )
+            parts.append(f"Your briefing for this access level:\n<profile>\n{profile}\n</profile>\n{tail}")
+
+        if self.live:
+            if (status := self.live.status.for_caller(new_tier, now)) and status != self.live.status.for_caller(old_tier, now):
+                parts.append(status.describe(self.live.tz, now))
+            if self.live.calendar and self.live.calendar_detail(new_tier) != self.live.calendar_detail(old_tier):
+                detail = self.live.calendar_detail(new_tier)
+                parts.append(self.live.calendar.context_summary(detail, self.settings.calendar.context_days, now))
+            if history := self.live.history_for(self.caller, now):
+                parts.append(history)
+        return "\n\n".join(parts)
+
+    # --- wrap-up -----------------------------------------------------------------------
+
     def finish(self, transcript: list[tuple[str, str]]) -> None:
-        self.transcript = transcript
+        from .live import redact_code_word
+
+        code_word = self.live.code_word if self.live else None
+        self.transcript = [(role, redact_code_word(text, code_word)) for role, text in transcript]
         self.ended_at = datetime.now(UTC)
 
     @property

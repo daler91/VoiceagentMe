@@ -84,6 +84,8 @@ class CallTools:
             "take_message": self.take_message,
             "end_call": self.end_call,
             "transfer_call": self.transfer_call,
+            "check_calendar": self.check_calendar,
+            "verify_code_word": self.verify_code_word,
         }
 
     async def lookup_about_me(self, params: FunctionCallParams):
@@ -123,6 +125,18 @@ class CallTools:
         )
         # The channel reads session.transfer_to once the stream closes and connects the call.
         await _say_then_end(params, line, reason="transfer")
+
+    async def check_calendar(self, params: FunctionCallParams):
+        await self._answer(params, self.session.check_calendar)
+
+    async def verify_code_word(self, params: FunctionCallParams):
+        await self._answer(params, self.session.verify_code_word)
+
+    async def _answer(self, params: FunctionCallParams, action) -> None:
+        try:
+            await params.result_callback(action(dict(params.arguments)))
+        except (ValueError, ToolError) as e:
+            await params.result_callback({"error": str(e)})
 
 
 async def run_call(
