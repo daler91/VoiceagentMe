@@ -1,0 +1,33 @@
+# Copy to config/contacts.yaml (which is gitignored) and fill in your people.
+#
+# Tiers decide what each caller may hear from your context documents:
+#   public    anyone (unknown callers get this automatically)
+#   contacts  people you know (the default for anyone listed here)
+#   trusted   family and close friends
+#
+# Use E.164 phone numbers: +1 then the 10 digits for US numbers.
+# Discord IDs: Discord settings > Advanced > Developer Mode, then right-click a user > Copy User ID.
+
+owner:
+  # Your own number(s) and Discord account, so the agent knows when it's you.
+  phones: ["+15550000000"]
+  discord_ids: []
+
+contacts:
+  - name: Elena Rivera
+    relationship: mom
+    tier: trusted
+    phones: ["+15551112222"]
+    # Only shown to the agent when this person calls.
+    notes: "Ask how the garden is doing. If she sounds worried, offer to put her through."
+    allow_transfer: true
+
+  - name: Priya Shah
+    relationship: coworker
+    tier: contacts
+    phones: ["+15553334444"]
+    discord_ids: ["123456789012345678"]
+    # IDs on other platforms you connect through the audio bridge, by channel name.
+    ids:
+      myapp: ["priya@example.com"]
+    notes: "If it's about work, tell her I'll reply on Slack."

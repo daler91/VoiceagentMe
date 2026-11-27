@@ -1,0 +1,232 @@
+// VoiceagentMe Discord bridge.
+//
+// Discord bots can't take DM or group calls; they join server voice channels. So this
+// bot watches one voice channel (your "call me" channel). When someone joins, it hops
+// in and connects them to the agent over the audio bridge websocket; when they leave,
+// or the agent hangs up, it leaves too.
+//
+// Audio: Discord delivers each speaker as an Opus stream (decrypted with DAVE end-to-end
+// encryption by @discordjs/voice). We decode to 48 kHz PCM, mix speakers into one mono
+// stream, and send 20 ms frames to the agent. The agent's audio comes back as mono PCM
+// and is played into the channel. {"type":"clear"} from the agent (the caller talked
+// over it) drops whatever hasn't played yet.
+
+import { dirname, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+
+import {
+  EndBehaviorType,
+  NoSubscriberBehavior,
+  StreamType,
+  VoiceConnectionStatus,
+  createAudioPlayer,
+  createAudioResource,
+  entersState,
+  getVoiceConnection,
+  joinVoiceChannel,
+} from "@discordjs/voice";
+import { Client, Events, GatewayIntentBits } from "discord.js";
+import dotenv from "dotenv";
+import prism from "prism-media";
+import WebSocket from "ws";
+
+import { FRAME_MS, FRAME_SAMPLES, Mixer, RATE, monoToStereo, stereoToMono } from "./audio.js";
+
+// Settings come from the repo's .env (shared with the agent), then a local one if present.
+const here = dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: resolve(here, "../../../.env"), quiet: true });
+dotenv.config({ quiet: true });
+
+const config = {
+  botToken: required("DISCORD_BOT_TOKEN"),
+  guildId: required("DISCORD_GUILD_ID"),
+  channelId: required("DISCORD_VOICE_CHANNEL_ID"),
+  bridgeToken: required("BRIDGE_TOKEN"),
+  agentUrl: process.env.AGENT_BRIDGE_URL || "ws://localhost:8000/bridge/ws",
+};
+
+function required(name) {
+  const value = (process.env[name] || "").trim();
+  if (!value) {
+    console.error(`Missing ${name}. Add it to the .env file in the repo root (see .env.example).`);
+    process.exit(2);
+  }
+  return value;
+}
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+class AgentCall {
+  constructor(guild, participants) {
+    this.guild = guild;
+    this.participants = participants;
+    this.key = participants.map((p) => p.id).sort().join(",");
+    this.closed = false;
+    this.mixer = new Mixer();
+    this.listening = new Set();
+  }
+
+  async start() {
+    log(`Starting call with ${this.participants.map((p) => p.name).join(", ")}`);
+    this.connection =
+      getVoiceConnection(config.guildId) ||
+      joinVoiceChannel({
+        guildId: config.guildId,
+        channelId: config.channelId,
+        adapterCreator: this.guild.voiceAdapterCreator,
+        selfDeaf: false, // we have to hear people
+        selfMute: false,
+      });
+    try {
+      await entersState(this.connection, VoiceConnectionStatus.Ready, 20_000);
+    } catch (err) {
+      log("Couldn't connect to the voice channel:", err.message);
+      this.stop("voice connection failed", { leave: true });
+      return;
+    }
+
+    // maxMissedFrames: Infinity keeps the player alive (sending silence) between replies.
+    this.player = createAudioPlayer({
+      behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity },
+    });
+    this.connection.subscribe(this.player);
+    this.resetPlayback();
+
+    this.onSpeaking = (userId) => this.listen(userId);
+    this.connection.receiver.speaking.on("start", this.onSpeaking);
+
+    this.ws = new WebSocket(config.agentUrl);
+    this.ws.on("open", () => {
+      const start = { type: "start", token: config.bridgeToken, channel: "discord", sample_rate: RATE };
+      if (this.participants.length === 1) start.caller = this.participants[0];
+      else start.participants = this.participants;
+      this.ws.send(JSON.stringify(start));
+      this.startTicker();
+    });
+    this.ws.on("message", (data, isBinary) => {
+      if (this.closed) return;
+      if (isBinary) {
+        this.playback.write(monoToStereo(data));
+        return;
+      }
+      const msg = JSON.parse(data.toString());
+      if (msg.type === "clear") this.resetPlayback();
+      if (msg.type === "end") log("The agent ended the call");
+    });
+    this.ws.on("close", (code, reason) => {
+      log(`Agent connection closed (${code}${reason.length ? `: ${reason}` : ""})`);
+      // Give the last words a moment to play, then leave until the channel changes.
+      setTimeout(() => this.stop("agent hung up", { leave: true }), 1500);
+    });
+    this.ws.on("error", (err) => log("Agent connection error:", err.message));
+  }
+
+  // Send exactly one 20 ms frame per 20 ms of wall time, catching up after timer jitter,
+  // so the agent's voice activity detection sees real-time audio (silence included).
+  startTicker() {
+    const startedAt = performance.now();
+    let sent = 0;
+    this.ticker = setInterval(() => {
+      if (this.ws.readyState !== WebSocket.OPEN) return;
+      const due = Math.floor((performance.now() - startedAt) / FRAME_MS) - sent;
+      for (let i = 0; i < Math.min(due, 10); i++) this.ws.send(this.mixer.nextFrame());
+      sent += due;
+    }, FRAME_MS / 2);
+  }
+
+  listen(userId) {
+    if (this.closed || this.listening.has(userId)) return;
+    if (!this.participants.some((p) => p.id === userId)) return; // e.g. a music bot in the channel
+    this.listening.add(userId);
+    const opus = this.connection.receiver.subscribe(userId, {
+      end: { behavior: EndBehaviorType.AfterSilence, duration: 1000 },
+    });
+    const decoder = new prism.opus.Decoder({ rate: RATE, channels: 2, frameSize: FRAME_SAMPLES });
+    opus.pipe(decoder);
+    decoder.on("data", (pcm) => this.mixer.push(userId, stereoToMono(pcm)));
+    const done = () => {
+      this.listening.delete(userId);
+      this.mixer.remove(userId);
+    };
+    opus.once("end", done);
+    opus.once("error", done);
+    decoder.once("error", (err) => {
+      log(`Couldn't decode audio from ${userId}:`, err.message);
+      done();
+    });
+  }
+
+  // A fresh stream for the agent's audio. Replacing it is how buffered speech is dropped
+  // instantly when the caller interrupts.
+  resetPlayback() {
+    if (this.playback) this.playback.end();
+    this.playback = new PassThrough();
+    this.player.play(createAudioResource(this.playback, { inputType: StreamType.Raw }));
+  }
+
+  stop(reason, { leave = false } = {}) {
+    if (this.closed) return;
+    this.closed = true;
+    log(`Call ended: ${reason}`);
+    clearInterval(this.ticker);
+    if (this.connection && this.onSpeaking) this.connection.receiver.speaking.off("start", this.onSpeaking);
+    if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close(1000, reason.slice(0, 100));
+    if (this.playback) this.playback.end();
+    if (this.player) this.player.stop(true);
+    if (leave) getVoiceConnection(config.guildId)?.destroy();
+  }
+}
+
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+let call = null;
+let reconcileTimer = null;
+
+function humansInChannel() {
+  const channel = client.channels.cache.get(config.channelId);
+  if (!channel || !channel.isVoiceBased()) return [];
+  return [...channel.members.values()]
+    .filter((member) => !member.user.bot)
+    .map((member) => ({ id: member.id, name: member.displayName }));
+}
+
+// Called whenever someone joins or leaves the channel. The agent decides how much to
+// share from who is on the call, so a change of people means a fresh call.
+function reconcile() {
+  clearTimeout(reconcileTimer);
+  reconcileTimer = setTimeout(async () => {
+    const humans = humansInChannel();
+    const key = humans.map((h) => h.id).sort().join(",");
+    if (call && call.key === key) return; // same people (even if the agent already hung up)
+    if (call) call.stop("people in the channel changed", { leave: humans.length === 0 });
+    call = null;
+    if (humans.length === 0) return;
+    const guild = await client.guilds.fetch(config.guildId);
+    call = new AgentCall(guild, humans);
+    await call.start();
+  }, 750);
+}
+
+client.once(Events.ClientReady, async () => {
+  log(`Logged in as ${client.user.tag}. Watching voice channel ${config.channelId}.`);
+  const guild = await client.guilds.fetch(config.guildId);
+  await guild.channels.fetch(config.channelId);
+  reconcile();
+});
+
+client.on(Events.VoiceStateUpdate, (before, after) => {
+  if (before.member?.user.bot && after.member?.user.bot) return;
+  if (before.channelId === config.channelId || after.channelId === config.channelId) reconcile();
+});
+
+function shutdown() {
+  log("Shutting down");
+  if (call) call.stop("bridge shutting down", { leave: true });
+  client.destroy().finally(() => process.exit(0));
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+client.login(config.botToken);

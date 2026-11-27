@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Node (Discord bridge)
+node_modules/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Your personal context lives in me/. It is private by default:
+# only the README and the example are committed. If you want to version
+# your real documents, use a private repo and remove these lines.
+me/*
+!me/README.md
+!me/about-me.example.md
+
+# Your contact list has real phone numbers and Discord IDs.
+config/contacts.yaml
+
+# Generated: distilled profiles, token counts, call logs and messages.
+.cache/
+data/

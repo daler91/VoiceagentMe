@@ -1,0 +1,69 @@
+# VoiceagentMe configuration. Secrets (API keys, tokens) go in .env, not here.
+# Every setting has a default; see src/voiceagentme/config.py for the full list.
+
+owner:
+  name: Your Name            # e.g. "Alex Rivera"
+  short_name: You            # what people call you on the phone, e.g. "Alex"
+  timezone: America/New_York # so the agent knows your local time
+  # Optional, in your own words. Added to the persona as-is.
+  speaking_style: ""
+  # Your real number, for transferring urgent calls (E.164). Leave empty to disable.
+  # It must NOT forward unanswered calls back to this agent.
+  transfer_number:
+
+llm:
+  model: claude-opus-5-5     # claude-sonnet-5-5 / claude-haiku-5-5 answer faster
+  effort: low                # keep live replies quick
+  cache_ttl: 5m              # 1h if calls often come 5-60 minutes apart
+  prewarm: true              # warm the prompt cache while the greeting plays
+  refusal_fallback: true
+
+knowledge:
+  source_dir: me
+  default_tier: contacts     # tier for anything you haven't marked
+  full_context_max_tokens: 60000
+  distill: true              # build per-tier profiles during `voiceagentme ingest`
+
+voice:
+  stt:
+    provider: deepgram
+    model: nova-3
+    language: en
+  tts:
+    provider: cartesia       # or elevenlabs
+    # A stock Cartesia voice so you can start right away. Clone your own voice in
+    # Cartesia (or ElevenLabs) and put its ID here to sound like you.
+    voice_id: 86e30c1d-714b-4074-a1f2-1cb6b552fb49
+  thinking_fillers: ["One sec.", "Hmm, let me think."]
+  max_call_minutes: 15
+  idle_seconds: 12
+
+policy:
+  # on_request: speaks as you; says it's an AI if someone sincerely asks.
+  # upfront:    also says so in the greeting.
+  disclosure: on_request
+
+greetings:
+  unknown: "Hey, this is {owner}. Who's calling?"
+  known: "Hey {caller}! What's up?"
+
+phone:
+  public_base_url:           # e.g. https://abc123.ngrok.app (where Twilio reaches this server)
+  validate_signature: true
+  unverified_caller_max_tier: contacts
+
+bridge:
+  enabled: true
+  web_client: true           # browser test page at /web
+
+server:
+  host: 0.0.0.0
+  port: 8000
+
+notify:
+  calls_dir: data/calls
+  webhook_url:               # Discord/Slack webhook or https://ntfy.sh/your-topic
+  push_on: known_or_messages
+  summarize: true
+
+contacts_file: config/contacts.yaml
