@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voiceagentme"
+version = "0.1.0"
+description = "A voice agent that answers your phone and Discord calls as you, grounded in a large personal context document."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  # Core: the knowledge engine, the persona prompt, and the text-mode chat.
+  # Kept below 2.x because Pipecat 1.17 pins anthropic<2.
+  "anthropic>=1.17,<2",
+  "pydantic>=2.7",
+  "pyyaml>=6",
+  "python-dotenv>=1",
+  "loguru>=0.7",
+  # Calendar: reading your private iCal link, including recurring events.
+  "icalendar>=6",
+  "recurring-ical-events>=3",
+]
+
+[project.optional-dependencies]
+# Real-time voice: Pipecat pipeline (VAD -> STT -> Claude -> TTS) and the web server
+# that phone (Twilio) and bridge (Discord, browser) connections land on.
+voice = [
+  "pipecat-ai[anthropic,deepgram,cartesia,elevenlabs,silero,websocket]==1.17.0",
+  "uvicorn[standard]>=0.30",
+  "python-multipart>=0.0.9",  # Twilio webhooks are form posts
+]
+# Desktop mode (Windows): speaks for you in voice chats through your own account, using a
+# virtual audio cable. Install together with `voice` to run the agent on the same PC.
+desktop = ["soundcard>=0.4.5", "prompt_toolkit>=3.0", "websockets>=13"]
+# Extra input formats for your context documents.
+docs = ["pypdf>=5", "python-docx>=1.1"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "httpx>=0.27"]
+
+[project.scripts]
+voiceagentme = "voiceagentme.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voiceagentme"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

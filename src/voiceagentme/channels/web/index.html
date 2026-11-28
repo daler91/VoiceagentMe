@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test Call</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #ffffff; --fg: #1c1c1e; --muted: #67676d; --border: #e2e2de;
+    --accent: #2b63d9; --accent-fg: #ffffff; --danger: #c43d3d; --live: #2f9e5b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141416; --card: #1d1d21; --fg: #ededf0; --muted: #9b9ba3; --border: #2f2f35;
+      --accent: #6d9bff; --accent-fg: #0d1426; --danger: #ff7a7a; --live: #5fd08f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: var(--bg); color: var(--fg);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main {
+    width: min(440px, calc(100vw - 32px)); padding: 24px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+  }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  p { margin: 0 0 16px; }
+  .muted { color: var(--muted); font-size: 0.925rem; }
+  label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: 14px; }
+  input, select {
+    display: block; width: 100%; margin-top: 6px; padding: 10px 12px; font: inherit;
+    color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  }
+  button {
+    width: 100%; padding: 12px; font: inherit; font-weight: 600; cursor: pointer;
+    color: var(--accent-fg); background: var(--accent); border: 0; border-radius: 8px;
+  }
+  button.hangup { background: var(--danger); }
+  button:disabled { opacity: 0.6; cursor: default; }
+  #status { margin: 14px 0 0; min-height: 1.5em; }
+  #status.live::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px;
+    border-radius: 50%; background: var(--live); vertical-align: middle;
+  }
+  .meter { height: 6px; margin-top: 10px; border-radius: 3px; background: var(--border); overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--live); transition: width 80ms linear; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Test call</h1>
+  <p class="muted">Talk to your agent through this microphone. Wear headphones so it doesn't hear itself.</p>
+  <label>Bridge token
+    <input id="token" type="password" autocomplete="off" placeholder="BRIDGE_TOKEN from your .env">
+  </label>
+  <label>Call as
+    <select id="tier">
+      <option value="public">An unknown caller (public)</option>
+      <option value="contacts">Someone you know (contacts)</option>
+      <option value="trusted">Family or a close friend (trusted)</option>
+    </select>
+  </label>
+  <button id="call" type="button">Start call</button>
+  <p id="status" class="muted" role="status">Not connected.</p>
+  <div class="meter" aria-hidden="true"><div id="level"></div></div>
+</main>
+<script>
+// Audio runs in an AudioWorklet: one processor captures 20 ms frames of 16-bit PCM
+// for the websocket, the other plays the agent's audio from a ring buffer that
+// can be emptied instantly when the caller barges in ("clear").
+const WORKLET = `
+class Capture extends AudioWorkletProcessor {
+  constructor() { super(); this.frame = new Int16Array(960); this.n = 0; this.peak = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const s = Math.max(-1, Math.min(1, ch[i]));
+      this.peak = Math.max(this.peak, Math.abs(s));
+      this.frame[this.n++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      if (this.n === this.frame.length) {
+        const out = this.frame.buffer.slice(0);
+        this.port.postMessage({ pcm: out, peak: this.peak }, [out]);
+        this.n = 0; this.peak = 0;
+      }
+    }
+    return true;
+  }
+}
+class Playback extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.q = new Float32Array(48000 * 30); this.r = 0; this.w = 0;
+    this.port.onmessage = (e) => {
+      if (e.data === "clear") { this.r = this.w = 0; return; }
+      const pcm = new Int16Array(e.data);
+      for (let i = 0; i < pcm.length; i++) {
+        this.q[this.w] = pcm[i] / 0x8000;
+        this.w = (this.w + 1) % this.q.length;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0][0];
+    for (let i = 0; i < out.length; i++) {
+      if (this.r === this.w) { out[i] = 0; continue; }
+      out[i] = this.q[this.r];
+      this.r = (this.r + 1) % this.q.length;
+    }
+    return true;
+  }
+}
+registerProcessor("capture", Capture);
+registerProcessor("playback", Playback);
+`;
+
+const RATE = 48000;
+const $ = (id) => document.getElementById(id);
+let ws = null, ctx = null, mic = null;
+
+try { $("token").value = localStorage.getItem("voiceagentme.token") || ""; } catch (_) {}
+
+function setStatus(text, live = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("live", live);
+}
+
+function setButton(inCall) {
+  const b = $("call");
+  b.textContent = inCall ? "Hang up" : "Start call";
+  b.classList.toggle("hangup", inCall);
+  b.disabled = false;
+}
+
+async function startCall() {
+  const token = $("token").value.trim();
+  if (!token) { setStatus("Enter the bridge token from your .env first."); return; }
+  try { localStorage.setItem("voiceagentme.token", token); } catch (_) {}
+  $("call").disabled = true;
+  setStatus("Starting microphone...");
+  try {
+    ctx = new AudioContext({ sampleRate: RATE });
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+    mic = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+  } catch (err) {
+    endCall(`Couldn't start audio: ${err.message}`);
+    return;
+  }
+
+  const capture = new AudioWorkletNode(ctx, "capture");
+  const playback = new AudioWorkletNode(ctx, "playback");
+  const silent = ctx.createGain();
+  silent.gain.value = 0; // keeps the capture node running without playing the mic back
+  ctx.createMediaStreamSource(mic).connect(capture).connect(silent).connect(ctx.destination);
+  playback.connect(ctx.destination);
+
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${scheme}://${location.host}/bridge/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "start", token, channel: "web", sample_rate: RATE, test_tier: $("tier").value }));
+    capture.port.onmessage = (e) => {
+      $("level").style.width = `${Math.min(100, e.data.peak * 140)}%`;
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data.pcm);
+    };
+    setStatus("Connected. Say hello.", true);
+    setButton(true);
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      const msg = JSON.parse(e.data);
+      if (msg.type === "clear") playback.port.postMessage("clear");
+      if (msg.type === "end") setStatus("The agent hung up.");
+      return;
+    }
+    playback.port.postMessage(e.data, [e.data]);
+  };
+  ws.onclose = (e) => endCall(e.code === 1008 ? `Refused: ${e.reason || "check the token"}` : "Call ended.");
+}
+
+function endCall(message) {
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (mic) { mic.getTracks().forEach((t) => t.stop()); mic = null; }
+  if (ctx) { ctx.close(); ctx = null; }
+  $("level").style.width = "0";
+  setStatus(message);
+  setButton(false);
+}
+
+$("call").addEventListener("click", () => (ws ? endCall("Call ended.") : startCall()));
+</script>
+</body>
+</html>
