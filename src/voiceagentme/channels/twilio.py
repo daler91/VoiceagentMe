@@ -124,6 +124,7 @@ class TwilioChannel:
             self.ctx.knowledge.get(),
             caller,
             live=self.ctx.live,
+            notifier=self.ctx.notifier,
             call_id=pending.call_sid,
             channel_can_transfer=True,
         )
@@ -149,8 +150,6 @@ class TwilioChannel:
             await run_call(
                 transport,
                 session,
-                settings,
-                self.ctx.notifier,
                 audio_in_sample_rate=TWILIO_SAMPLE_RATE,
                 audio_out_sample_rate=TWILIO_SAMPLE_RATE,
             )

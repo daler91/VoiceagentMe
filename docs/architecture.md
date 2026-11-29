@@ -7,13 +7,48 @@ channels/   how a call arrives      Twilio webhooks + media stream, the audio br
    │
 voice/      real-time audio          Pipecat: VAD → STT → Claude → TTS, barge-in, prewarm
    │
-agent/      the persona              caller → tier, prompt, tools, call session, records, text chat
+agent/      the persona              caller → tier, conversation types, tools, session, records, text chat
    │
 knowledge/  what it knows about you  documents → sections + tiers → chunks, index, profiles
 ```
 
 `knowledge` and `agent` have no real-time dependencies. That's why `voiceagentme chat` works
 with only an Anthropic key, and why most of the logic is tested offline.
+
+## Conversation types and tools
+
+Two ideas in the agent layer carry most of the behavior. Both are built so that the app
+grows by adding a file, not by editing several.
+
+**A conversation type** (`agent/conversations/`) is what kind of exchange the agent is in.
+There are two: a `call` (someone reached you, and everything they say is for the agent) and
+a `voice_chat` (a group chat you've joined, where it only answers to your name). Each is one
+object that bundles:
+
+| It decides | Call | Voice chat |
+|---|---|---|
+| The persona prompt | answering your phone as you | your voice among friends; may reply `[quiet]` |
+| The tools | messages, end call, transfer, calendar, code word, notes lookup | messages, calendar, notes lookup |
+| The call context | caller, access level, transfer, code-word hint | "chosen by you" access level |
+| The first words | a greeting | nothing, unless you set an announcement |
+| How to listen | every utterance; "still there?" after silence; time limit | only when named, plus follow-ups |
+| What's kept | record and transcript | nothing, unless a message was taken |
+
+The rules that must hold everywhere (never claim to be human, never invent facts, don't
+over-share, no commitments, no codes) are shared sentences in `agent/prompt.py: CORE_RULES`.
+Each persona places them word for word, and a test checks that every type contains every one.
+
+**A tool** (`agent/tools/`) is something the agent can do. Each is defined once: what the
+model is told about it, and the function that carries it out. That function returns a
+`ToolOutcome`: the result for the model, plus optionally a line to say, whether the
+conversation is over, and slow follow-up work to run in the background.
+
+Nothing else knows a tool by name. The text chat and the voice pipeline both call
+`CallSession.run_tool` and act on the outcome, so a tool behaves the same in the terminal
+as on a call, and a refusal, bad arguments, or a crash inside a tool all come back as an
+error the model can recover from.
+
+Adding either is covered in [extending.md](extending.md).
 
 ## A call, end to end
 
@@ -23,10 +58,11 @@ with only an Anthropic key, and why most of the logic is tested offline.
 2. **Identity** (`agent/callers.py`). The ID is looked up in `config/contacts.yaml` to get a
    `CallerIdentity` with a tier. Unknown callers are `public`. Unverified phone numbers are
    capped. A group (several people in a Discord channel) gets the lowest tier among them.
-3. **Session** (`agent/session.py`). `CallSession` picks the knowledge view for that tier and
-   builds:
-   - the **system prompt**: persona rules + distilled profile + notes (or a table of contents).
-     It depends only on the tier, so it's byte-identical across calls and cacheable.
+3. **Session** (`agent/session.py`). The channel says which conversation type this is.
+   `CallSession` picks the knowledge view for the caller's tier and asks the type for:
+   - the **tools** this setup offers, and the **system prompt**: persona rules + distilled
+     profile + notes (or a table of contents). Both depend only on the type, the tier, and
+     your setup, so they're byte-identical across calls and cacheable.
    - the **call context**: caller, access level, per-person instructions, local time, whether
      transfer is available, plus live context (`agent/live.py`): your status line, your
      schedule, and the caller's recent calls and open messages, each filtered by tier. Sent
@@ -36,7 +72,11 @@ with only an Anthropic key, and why most of the logic is tested offline.
    aggregator (Silero VAD) → [retrieval injector] → Claude → TTS → transport output →
    assistant aggregator. When the caller talks over the agent, Pipecat stops the TTS and the
    transport flushes buffered audio (Twilio `clear`, bridge `{"type":"clear"}`).
-5. **Tools.** `take_message` records a message (urgent ones are pushed immediately).
+   The conversation type's listening policy picks the turn-taking (`voice/turns.py`): a call
+   treats every utterance as a turn; a group chat only wakes on your name, and adds its
+   overheard log and quiet filter (`voice/groupchat.py`).
+5. **Tools.** The model's tool calls go through `CallSession.run_tool`, and the pipeline acts
+   on the outcome. `take_message` records a message (urgent ones are pushed immediately).
    `check_calendar` reads your schedule at the caller's detail level. `verify_code_word`
    checks a spoken code word on the server and, on a match, raises the caller's tier for the
    rest of the call; the newly allowed notes and context arrive as the tool result, so the
@@ -73,10 +113,10 @@ as untrusted.
 Claude's prompt cache is a prefix match over tools → system → messages. The design keeps
 the expensive part stable:
 
-- **Tools** depend only on the context mode (full or retrieval), not on the caller or
-  channel. `transfer_call` is always present and refuses when unavailable, instead of being
-  added or removed.
-- **System prompt** depends only on the tier. No timestamps, caller names, or channel
+- **Tools** depend only on the conversation type and your setup (notes size, calendar,
+  code word), not on the caller or channel. `transfer_call` is always present on calls and
+  refuses when unavailable, instead of being added or removed.
+- **System prompt** depends only on the conversation type and the tier. No timestamps, caller names, or channel
   details. Pipecat puts a cache breakpoint at its end (`llm.cache_ttl`, 5 minutes by default).
 - **Messages**: per-call context first, then the conversation. Pipecat marks the last two
   user turns, so each turn reads everything before it.
@@ -106,7 +146,9 @@ from a characters-per-token estimate otherwise.
 |---|---|
 | Connect a new voice system | Speak the bridge protocol, or add a channel module. See [adding-a-channel.md](adding-a-channel.md) |
 | Use a different STT/TTS provider | `voice/services.py` (Pipecat has dozens) + an option in `config.py` |
-| Add a tool (calendar lookup, CRM, home automation) | A `ToolSpec` in `agent/tools.py`, an action on `CallSession`, a handler in `voice/pipeline.py` (and `agent/chat.py`) |
+| Add a tool (send a text, look something up, home automation) | One `Tool` in `agent/tools/`, listed in the conversation types that offer it. See [extending.md](extending.md) |
+| Add a kind of conversation (voicemail box, outbound call, meeting) | One `Conversation` subclass in `agent/conversations/`. See [extending.md](extending.md) |
+| Change how turns are taken | A strategy in `voice/turns.py`, selected from the type's `Listening` policy |
 | Semantic search | Replace `knowledge/search.py: BM25Index` with an embedding index of the same shape |
 | Different notification targets | `agent/notify.py: Notifier._push` |
-| Change how it talks | `agent/prompt.py`, `config/agent.yaml` greetings, and the "How I talk" section of your notes |
+| Change how it talks | The persona in `agent/conversations/call.py` or `voice_chat.py`, the shared rules in `agent/prompt.py`, `config/agent.yaml` greetings, and the "How I talk" section of your notes |

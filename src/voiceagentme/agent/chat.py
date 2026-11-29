@@ -1,21 +1,26 @@
-"""Text-mode conversation in the terminal: the same persona, prompt, and tools as a call.
+"""Text-mode conversation in the terminal: the same persona, prompt, and tools as a live one.
 
 Use it to tune your context documents before wiring up phone or Discord:
 
-    voiceagentme chat --as public      # what a stranger would hear
-    voiceagentme chat --caller Jane    # pretend to be a contact from contacts.yaml
+    voiceagentme chat --as public            # what a stranger would hear on a call
+    voiceagentme chat --caller Jane          # pretend to be a contact from contacts.yaml
+    voiceagentme chat --kind voice_chat      # how it behaves in a group voice chat
+
+Tools run through the same `CallSession.run_tool` the voice pipeline uses, so what a tool
+does here is what it does on a call.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 
 from loguru import logger
 
 from ..config import Settings
-from .notify import Notifier
-from .session import CallSession, ToolError, transcript_from_messages
+from .session import CallSession, transcript_from_messages
+from .tools import ToolOutcome
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 DIM = "\033[2m"
@@ -23,27 +28,26 @@ RESET = "\033[0m"
 
 
 class TextChat:
-    def __init__(self, settings: Settings, session: CallSession, *, record: bool = False, show_usage: bool = True):
+    def __init__(self, settings: Settings, session: CallSession, *, show_usage: bool = True):
         import anthropic
 
         self.settings = settings
         self.session = session
-        self.record = record
         self.show_usage = show_usage
         self.client = anthropic.Anthropic()
-        self.notifier = Notifier(settings)
-        # The same opening a voice call has: call context, then the greeting already spoken.
-        self.messages: list[dict] = [
-            {"role": "user", "content": session.call_context},
-            {"role": "assistant", "content": session.greeting},
-        ]
+        # The same opening a voice conversation has: the context, then whatever the agent
+        # said first (a greeting on a call; usually nothing in a voice chat).
+        self.messages: list[dict] = [{"role": "user", "content": session.call_context}]
+        if session.greeting:
+            self.messages.append({"role": "assistant", "content": session.greeting})
 
     def run(self) -> None:
         s = self.session
         print(f"{DIM}Chatting as: {s.caller.display}")
-        print(f"Access level: {s.caller.tier.value} | context mode: {s.mode} | model: {self.settings.llm.model}")
+        print(f"Conversation: {s.kind.name} | access level: {s.caller.tier.value} | context mode: {s.mode} | model: {self.settings.llm.model}")
         print(f"Type /quit to hang up.{RESET}\n")
-        print(f"them> {s.greeting}")
+        if s.greeting:
+            print(f"them> {s.greeting}")
         try:
             while True:
                 try:
@@ -86,14 +90,16 @@ class TextChat:
         return kwargs
 
     def _respond(self) -> bool:
-        """Run the model (and any tools) until it finishes its turn. True = call ended."""
+        """Run the model (and any tools) until it finishes its turn. True = conversation over."""
         json_retries = 0
         while True:
             print("them> ", end="", flush=True)
+            said = []
             try:
                 with self.client.beta.messages.stream(**self._request_kwargs()) as stream:
                     for event in stream:
                         if event.type == "text":
+                            said.append(event.text)
                             print(event.text, end="", flush=True)
                     response = stream.get_final_message()
             except ValueError:  # tool input JSON the SDK couldn't parse at all; re-issue the turn
@@ -102,6 +108,9 @@ class TextChat:
                     raise
                 continue
             print()
+            quiet = self.session.kind.quiet_marker
+            if quiet and "".join(said).strip() == quiet:
+                print(f"{DIM}  [stays quiet: in a live conversation nothing would be said]{RESET}")
             self.messages.append({"role": "assistant", "content": response.content})
             if self.show_usage:
                 u = response.usage
@@ -119,65 +128,44 @@ class TextChat:
                 print(f"{DIM}  [reply cut off at max_tokens; skipping its tool call]{RESET}")
                 return False
 
-            results, ended = [], False
+            results, over = [], False
             for block in tool_uses:
-                try:
-                    output, ends_call = self._run_tool(block.name, block.input)
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-                    ended = ended or ends_call
-                except ToolError as e:
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(e), "is_error": True})
-                except ValueError as e:  # bad or truncated arguments
-                    results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": json.dumps({"INVALID_INPUT": str(e)}),
-                            "is_error": True,
-                        }
-                    )
+                outcome = self._run_tool(block.name, block.input)
+                result = {"type": "tool_result", "tool_use_id": block.id, "content": outcome.result}
+                if outcome.is_error:
+                    result["is_error"] = True
+                results.append(result)
+                over = over or outcome.ends_conversation
             self.messages.append({"role": "user", "content": results})
-            if ended:
+            if over:
                 return True
 
-    def _run_tool(self, name: str, args) -> tuple[str, bool]:
+    def _run_tool(self, name: str, args) -> ToolOutcome:
+        """Run a tool the way a live conversation would, and show what it did."""
         s = self.session
-        shown = {**args, "code_word": "***"} if isinstance(args, dict) and "code_word" in args else args
+        shown = s.tool(name).redact(args) if s.has_tool(name) else args
         print(f"{DIM}  [tool: {name} {json.dumps(shown, ensure_ascii=False)}]{RESET}")
-        if name == "lookup_about_me":
-            query = s.tool(name).validate(args)["query"]
-            return s.lookup(query), False
-        if name == "take_message":
-            message = s.take_message(args)
-            if message.urgency == "urgent" and self.record:
-                self.notifier.urgent_message(s, message)
-            return "Message saved. Briefly confirm to the caller.", False
-        if name == "end_call":
-            print(f"them> {s.end(args)}")
-            print(f"{DIM}  [call ended]{RESET}")
-            return "Call ended.", True
-        if name == "transfer_call":
-            line = s.transfer(args)
-            print(f"them> {line}")
-            print(f"{DIM}  [would transfer to {s.transfer_to}; ending the chat]{RESET}")
-            return "Transferring.", True
-        if name == "check_calendar":
-            return s.check_calendar(args), False
-        if name == "verify_code_word":
-            result = s.verify_code_word(args)
-            if s.verified_by_code_word:
-                print(f"{DIM}  [verified: access is now {s.caller.tier.value}]{RESET}")
-            return result, False
-        raise ToolError(f"Unknown tool {name}")
+        tier_before = s.caller.tier
+        outcome = asyncio.run(s.run_tool(name, args))
+        if outcome.is_error:
+            print(f"{DIM}  [not done: {outcome.result}]{RESET}")
+        if outcome.say:
+            print(f"them> {outcome.say}")
+        if s.caller.tier is not tier_before:
+            print(f"{DIM}  [verified: access is now {s.caller.tier.value}]{RESET}")
+        if outcome.ends_conversation:
+            where = f"; a real call would now go to {s.transfer_to}" if s.transfer_to else ""
+            print(f"{DIM}  [conversation over: {s.outcome}{where}]{RESET}")
+        return outcome
 
     def _wrap_up(self) -> None:
         s = self.session
-        s.finish(transcript_from_messages(self.messages))
+        s.finish(transcript_from_messages(self.messages, quiet_marker=s.kind.quiet_marker))
         for m in s.messages:
             print(f"{DIM}Message taken ({m.urgency}) from {m.caller_name}: {m.message}{RESET}")
-        if self.record:
+        if s.notifier and s.worth_recording:
             try:
-                path = self.notifier.call_finished(s)
+                path = s.notifier.call_finished(s)
                 print(f"{DIM}Call record: {path}{RESET}")
             except Exception as e:
                 logger.warning(f"Couldn't write the call record: {e}")

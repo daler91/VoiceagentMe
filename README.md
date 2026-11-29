@@ -59,6 +59,7 @@ voiceagentme inspect              # how your notes split into tiers, token count
 voiceagentme ingest               # exact token counts + distilled profile per tier
 voiceagentme chat --as public     # what a stranger hears
 voiceagentme chat --as trusted    # what family hears
+voiceagentme chat --kind voice_chat   # how it behaves in a group voice chat (desktop mode)
 ```
 
 `chat` prints token usage after each reply, so you can see the prompt cache working
@@ -156,20 +157,26 @@ config/contacts.yaml        your people (gitignored; start from contacts.example
 me/                         your context documents (gitignored except README + example)
 src/voiceagentme/
   knowledge/                load docs, split sections, tiers, chunk, BM25 search, distill, cache
-  agent/                    callers & tiers, persona prompt, tools, call session, records, text chat,
+  agent/                    callers & tiers, call session, records, text chat,
                             live context: status, calendar, memory, code word
-  voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm
+    conversations/          one module per kind of conversation (call, voice chat): prompt, tools, manners
+    tools/                  one module per thing the agent can do; chat and voice both run them from here
+  voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm, turn-taking
   channels/                 FastAPI server: Twilio webhooks + media stream, audio bridge, /web page,
                             owner API (/owner/status, /owner/messages)
   cli.py                    voiceagentme ingest | inspect | chat | serve | desktop | status | messages | calendar
   desktop/                  Windows client: headphone loopback in, virtual cable out, typing
 bridges/discord/            Node sidecar: Discord voice channel ⇄ audio bridge
-docs/                       architecture, live context, phone, desktop, Discord, adding a channel
+docs/                       architecture, extending (tools, conversation types), live context, phone,
+                            desktop, Discord, adding a channel
 tests/                      offline tests (no API keys needed)
 ```
 
 The layers only depend downward: `channels → voice → agent → knowledge`. You can use
 `knowledge` and `agent` without any real-time dependencies (that's what `chat` does).
+
+Adding something the agent can do, or a new kind of conversation, is one new file each:
+see [docs/extending.md](docs/extending.md).
 More in [docs/architecture.md](docs/architecture.md).
 
 ## Good to know

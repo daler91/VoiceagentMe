@@ -192,51 +192,86 @@ class FakeParams:
         self.frames.append(frame)
 
 
-def _tools(settings, transfer=False, tier="trusted"):
+def _session(settings, transfer=False, tier="trusted"):
     from voiceagentme.agent import CallSession, ContactBook, Notifier
     from voiceagentme.knowledge import KnowledgeBase
-    from voiceagentme.voice.pipeline import CallTools
 
     book = ContactBook.load(settings.root / "config" / "contacts.yaml")
     caller = book.identify_platform("discord", "42" if tier == "trusted" else "999")
-    session = CallSession(settings, KnowledgeBase.load(settings), caller, channel_can_transfer=transfer)
-    return session, CallTools(session, Notifier(settings))
+    return CallSession(
+        settings, KnowledgeBase.load(settings), caller, notifier=Notifier(settings), channel_can_transfer=transfer
+    )
+
+
+async def model_calls(session, name, arguments) -> FakeParams:
+    """What Pipecat does when the model uses a tool during a live conversation."""
+    from voiceagentme.voice.pipeline import tool_handler
+
+    params = FakeParams(arguments)
+    await tool_handler(session, session.tool(name))(params)
+    return params
+
+
+def test_every_tool_has_a_voice_handler(settings):
+    from voiceagentme.voice.pipeline import tools_schema
+
+    session = _session(settings)
+    schema = tools_schema(session)
+    assert [f.name for f in schema.standard_tools] == [t.name for t in session.tools]
+    assert all(f.handler is not None for f in schema.standard_tools)
 
 
 async def test_end_call_speaks_goodbye_then_ends(settings):
     from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame
 
-    session, tools = _tools(settings)
-    params = FakeParams({"goodbye": "Alright, talk soon!"})
-    await tools.end_call(params)
+    session = _session(settings)
+    params = await model_calls(session, "end_call", {"goodbye": "Alright, talk soon!"})
     (result, props), = params.results
-    assert result == {"ok": True} and props.run_llm is False  # don't generate another reply
+    assert result == "Call ended." and props.run_llm is False  # don't generate another reply
     assert [type(f) for f in params.frames] == [TTSSpeakFrame, EndWorkerFrame]  # goodbye first
     assert params.frames[0].text == "Alright, talk soon!"
     assert session.outcome == "ended by the agent"
 
-    bad = FakeParams({})
-    await tools.end_call(bad)
+    bad = await model_calls(session, "end_call", {})
     assert "error" in bad.results[0][0] and bad.frames == []  # model gets the error, call continues
 
 
 async def test_take_message_and_transfer_handlers(settings):
-    session, tools = _tools(settings)
-    params = FakeParams({"message": "Call me back", "urgency": "low"})
-    await tools.take_message(params)
-    assert params.results[0][0]["saved"] and session.messages[0].caller_name == "Elena Rivera"
+    session = _session(settings)
+    pushed = []
+    session.notifier.urgent_message = lambda s, message: pushed.append(message.message)
+    session.run_in_background = lambda work: work()  # run it inline so the test can see it
 
-    refused = FakeParams({"reason": "urgent", "message_to_caller": "One sec"})
-    await tools.transfer_call(refused)  # no transfer number configured / not available
-    assert "error" in refused.results[0][0] and refused.frames == []
+    params = await model_calls(session, "take_message", {"message": "Call me back", "urgency": "low"})
+    assert params.results[0][0].startswith("Message saved") and session.messages[0].caller_name == "Elena Rivera"
+    assert pushed == []  # only urgent messages are pushed during the call
+    await model_calls(session, "take_message", {"message": "Dad is in the ER", "urgency": "urgent"})
+    assert pushed == ["Dad is in the ER"]
+
+    refused = await model_calls(session, "transfer_call", {"reason": "urgent", "message_to_caller": "One sec"})
+    assert "error" in refused.results[0][0] and refused.frames == []  # no transfer on this channel
     assert session.transfer_to is None
 
 
 async def test_lookup_handler_searches_only_the_callers_tier(settings):
-    session, tools = _tools(settings, tier="public")
-    params = FakeParams({"query": "partner Sam dog Biscuit"})
-    await tools.lookup_about_me(params)
+    settings.knowledge.full_context_max_tokens = 100  # retrieval mode, so the lookup tool exists
+    session = _session(settings, tier="public")
+    params = await model_calls(session, "lookup_about_me", {"query": "partner Sam dog Biscuit"})
     assert "Biscuit" not in str(params.results[0][0])  # trusted-only, caller is public
+
+
+async def test_a_crashing_tool_does_not_strand_the_call(settings):
+    from dataclasses import replace
+
+    session = _session(settings)
+
+    def explode(session, args):
+        raise RuntimeError("database on fire")
+
+    session.tools = [replace(tool, run=explode) if tool.name == "take_message" else tool for tool in session.tools]
+    params = await model_calls(session, "take_message", {"message": "hi", "urgency": "low"})
+    assert "internal error" in params.results[0][0]["error"]  # the model hears about it and carries on
+    assert "database" not in str(params.results)  # without the internals
 
 
 def test_owner_api_status_and_messages(settings, monkeypatch):
@@ -273,10 +308,9 @@ def test_owner_api_status_and_messages(settings, monkeypatch):
 
 
 async def test_code_word_and_calendar_handlers(settings, monkeypatch):
-    from voiceagentme.agent import CallSession, ContactBook, Notifier
+    from voiceagentme.agent import CallSession, ContactBook
     from voiceagentme.agent.live import LiveContext
     from voiceagentme.knowledge import KnowledgeBase, Tier
-    from voiceagentme.voice.pipeline import CallTools
 
     monkeypatch.setenv("CODE_WORD", "blue pineapple")
     monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
@@ -287,18 +321,11 @@ async def test_code_word_and_calendar_handlers(settings, monkeypatch):
     live = LiveContext(settings, contacts=lambda: book)
     caller = book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-C")
     session = CallSession(settings, KnowledgeBase.load(settings), caller, live=live)
-    tools = CallTools(session, Notifier(settings))
-    assert "verify_code_word" in [t.name for t in session.tools]
-    assert "verify_code_word" in tools.handlers() and "check_calendar" in tools.handlers()
+    assert session.has_tool("verify_code_word")
+    assert not session.has_tool("check_calendar")  # no calendar connected, so it isn't offered
 
-    wrong = FakeParams({"code_word": "red apple"})
-    await tools.verify_code_word(wrong)
+    wrong = await model_calls(session, "verify_code_word", {"code_word": "red apple"})
     assert "not the code word" in wrong.results[0][0]
 
-    right = FakeParams({"code_word": "Blue pineapple"})
-    await tools.verify_code_word(right)
+    right = await model_calls(session, "verify_code_word", {"code_word": "Blue pineapple"})
     assert right.results[0][0].startswith("Verified") and session.caller.tier is Tier.TRUSTED
-
-    no_calendar = FakeParams({"start_date": "2026-12-01"})
-    await tools.check_calendar(no_calendar)  # not a declared tool without a calendar
-    assert "error" in no_calendar.results[0][0]

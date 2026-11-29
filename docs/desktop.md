@@ -63,6 +63,16 @@ what you type ──▶ agent ──▶ spoken in your voice
 5. **Sound like you (optional).** Clone your voice in Cartesia or ElevenLabs and put the voice
    ID under `voice.tts.voice_id`.
 
+## Try the persona first, without any audio
+
+```powershell
+voiceagentme chat --kind voice_chat --as contacts
+```
+
+Type what people in the chat would say ("person 1: Alex, you in for Saturday?") and see how
+it answers, and when it decides to stay quiet. It uses the same prompt and tools as the real
+thing, so this is the quickest way to tune how it behaves before setting up audio.
+
 ## Running it
 
 ```powershell

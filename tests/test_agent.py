@@ -2,17 +2,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from helpers import use
 
 from voiceagentme.agent import (
     CallSession,
     ContactBook,
-    ToolError,
     simulated_caller,
     transcript_from_messages,
 )
 from voiceagentme.agent.callers import ContactsFile, normalize_phone
 from voiceagentme.agent.notify import Notifier
-from voiceagentme.agent.prompt import build_system_prompt
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import KnowledgeBase, Tier
 
@@ -79,12 +78,14 @@ def test_identify_platform_and_groups():
 
 
 def test_system_prompt_is_stable_and_tier_filtered(settings, kb):
-    public = build_system_prompt(settings, kb.view(Tier.PUBLIC))
-    assert public == build_system_prompt(settings, kb.view(Tier.PUBLIC))  # cacheable
+    book = ContactBook(CONTACTS)
+    public = CallSession(settings, kb, simulated_caller(Tier.PUBLIC)).system_prompt
+    # Cacheable: a different public caller, on a different channel, gets the same bytes.
+    assert public == CallSession(settings, kb, book.identify_phone("+15557778888"), channel_can_transfer=True).system_prompt
     assert "You are Alex Rivera" in public
     assert "never claim to be human" in public
     assert "Fieldnote" not in public and "Biscuit" not in public
-    trusted = build_system_prompt(settings, kb.view(Tier.TRUSTED))
+    trusted = CallSession(settings, kb, simulated_caller(Tier.TRUSTED)).system_prompt
     assert "Biscuit" in trusted and "January 14" not in trusted
 
 
@@ -114,20 +115,28 @@ def test_upfront_disclosure_greeting(settings, kb):
 def test_tools_messages_and_transfer_rules(settings, kb):
     book = ContactBook(CONTACTS)
     mom = CallSession(settings, kb, book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A"), channel_can_transfer=True)
-    msg = mom.take_message({"message": "Call me about Sunday dinner", "urgency": "normal"})
+    saved = use(mom, "take_message", {"message": "Call me about Sunday dinner", "urgency": "normal"})
+    assert not saved.is_error and not saved.ends_conversation
+    [msg] = mom.messages
     assert msg.caller_name == "Elena Rivera" and msg.callback_number == "+15551112222"
-    with pytest.raises(ValueError):
-        mom.take_message({"message": "x", "urgency": "whenever"})
-    assert mom.transfer({"reason": "urgent", "message_to_caller": "Hang on"}) == "Hang on"
+    bad = use(mom, "take_message", {"message": "x", "urgency": "whenever"})
+    assert bad.is_error and "urgency" in bad.result and len(mom.messages) == 1  # told why; nothing saved
+    transfer = {"reason": "urgent", "message_to_caller": "Hang on"}
+    put_through = use(mom, "transfer_call", transfer)
+    assert put_through.say == "Hang on" and put_through.ends_conversation
     assert mom.transfer_to == "+15559990000"
 
     coworker = CallSession(settings, kb, book.identify_phone("+15553334444"), channel_can_transfer=True)
-    with pytest.raises(ToolError):
-        coworker.transfer({"reason": "urgent", "message_to_caller": "Hang on"})
+    refused = use(coworker, "transfer_call", transfer)  # not marked allow_transfer
+    assert refused.is_error and not refused.ends_conversation and coworker.transfer_to is None
     discord = CallSession(settings, kb, book.identify_platform("discord", "123"), channel_can_transfer=False)
     assert "transfer_call" in [t.name for t in discord.tools]  # same tool list, so the prompt prefix caches
-    with pytest.raises(ToolError):
-        discord.transfer({"reason": "urgent", "message_to_caller": "Hang on"})
+    assert use(discord, "transfer_call", transfer).is_error
+
+    goodbye = use(discord, "end_call", {"goodbye": "Alright, talk soon!"})
+    assert goodbye.say == "Alright, talk soon!" and goodbye.ends_conversation
+    assert discord.outcome == "ended by the agent"
+    assert use(discord, "no_such_tool").is_error
 
 
 def test_retrieval_mode_tools_and_notes(settings):
@@ -140,7 +149,8 @@ def test_retrieval_mode_tools_and_notes(settings):
     note = session.retrieval_note("what are you up to on saturday?")
     assert note and "Crux" in note
     assert session.retrieval_note("saturday climbing at crux") is None  # not repeated
-    assert "Crux" in session.lookup("climbing gym")
+    assert "Crux" in use(session, "lookup_about_me", {"query": "climbing gym"}).result
+    assert session.tool("lookup_about_me").filler  # voice says "one sec" while it runs
 
 
 def test_transcript_and_record(settings, kb, tmp_path):
@@ -154,7 +164,7 @@ def test_transcript_and_record(settings, kb, tmp_path):
     ]
     transcript = transcript_from_messages(messages)
     assert transcript == [("agent", session.greeting), ("caller", "hi it's Bob"), ("agent", "Hey Bob!")]
-    session.take_message({"message": "Call Bob back", "urgency": "low", "caller_name": "Bob"})
+    use(session, "take_message", {"message": "Call Bob back", "urgency": "low", "caller_name": "Bob"})
     session.finish(transcript)
     path = Notifier(settings).call_finished(session)
     text = path.read_text()

@@ -35,6 +35,9 @@ One websocket per call, at `ws(s)://<agent>/bridge/ws`.
 - `sample_rate`: one of 8000, 16000, 24000, 44100, 48000. Audio both ways uses this rate.
 - Instead of `caller`, send `"participants": [{"id": "...", "name": "..."}, ...]` for a group;
   everyone gets the lowest tier among them.
+- Clients that need different handling have a row in `PROFILES` in `channels/bridge.py`:
+  which conversation type they're in, how the caller is worked out, and whether the client
+  is your own. Everything else is treated as a call from whoever the client names.
 - `channel: "web"` is special: it's for testing, and takes `"test_tier": "public" | "contacts" | "trusted"`
   instead of a caller.
 - `channel: "desktop"` is a group voice chat on your own account (`voiceagentme desktop`). It
@@ -95,8 +98,9 @@ async def media_stream(self, websocket):
     await websocket.accept()
     # 1. Work out who is calling from an authenticated source (signed webhook, token).
     caller = self.ctx.contacts().identify_phone(verified_from_number, stir_verstat=...)
-    # 2. One session per call.
-    session = CallSession(self.ctx.settings, self.ctx.knowledge.get(), caller)
+    # 2. One session per call. `kind` says what sort of conversation this is; a call is the default.
+    session = CallSession(self.ctx.settings, self.ctx.knowledge.get(), caller,
+                          live=self.ctx.live, notifier=self.ctx.notifier)
     # 3. The provider's transport.
     transport = FastAPIWebsocketTransport(
         websocket=websocket,
@@ -107,8 +111,7 @@ async def media_stream(self, websocket):
         ),
     )
     # 4. Same pipeline as every other channel.
-    await run_call(transport, session, self.ctx.settings, self.ctx.notifier,
-                   audio_in_sample_rate=8000, audio_out_sample_rate=8000)
+    await run_call(transport, session, audio_in_sample_rate=8000, audio_out_sample_rate=8000)
 ```
 
 Then register the router in `channels/server.py`. Pipecat's serializers and transports are
@@ -116,3 +119,7 @@ listed in its docs: https://docs.pipecat.ai
 
 If the channel has a meaningful label, add it to `CHANNEL_LABEL` in `agent/prompt.py` so the
 agent knows how it's being reached ("Discord voice channel", "phone call", ...).
+
+A channel only delivers audio and says who's on the line. What the agent says and does there
+is the conversation type's job: pass `kind=` to `CallSession` for anything other than a
+plain call, and see [extending.md](extending.md) to add a type or a tool.

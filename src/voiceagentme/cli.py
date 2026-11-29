@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("inspect", help="Show how your documents were split into tiers, and what each caller gets")
     p.add_argument("--prompt", metavar="TIER", help="Print the full system prompt for a caller tier")
+    p.add_argument("--kind", default="call", help="Conversation type for --prompt: call or voice_chat (default: call)")
     p.add_argument("--search", metavar="QUERY", help="Try a retrieval query")
     p.add_argument("--tier", default="trusted", help="Tier for --search (default: trusted)")
     p.set_defaults(func=cmd_inspect)
@@ -34,6 +35,7 @@ def main(argv: list[str] | None = None) -> None:
     who.add_argument("--as", dest="as_tier", metavar="TIER", help="Simulate a caller at this tier: public, contacts, trusted (default: trusted)")
     who.add_argument("--caller", metavar="NAME", help="Pretend to be this person from contacts.yaml")
     who.add_argument("--phone", metavar="NUMBER", help="Pretend to call from this number")
+    p.add_argument("--kind", default="call", help="Conversation type to try: call or voice_chat (default: call)")
     p.add_argument("--record", action="store_true", help="Write a call record and send notifications, like a real call")
     p.set_defaults(func=cmd_chat)
 
@@ -101,10 +103,13 @@ def cmd_inspect(args, settings: Settings) -> None:
 
     kb = KnowledgeBase.load(settings)
     if args.prompt:
-        from .agent.prompt import build_system_prompt
+        from .agent.session import CallSession
 
-        tier = _caller_tier(args.prompt)
-        print(build_system_prompt(settings, kb.view(tier)))
+        # A throwaway session, so the prompt shows exactly what a conversation would get,
+        # including the tools and instructions your setup turns on.
+        kind = _kind(args.kind)
+        caller = kind.test_caller(settings, _caller_tier(args.prompt))
+        print(CallSession(settings, kb, caller, kind=kind, live=_live(settings)).system_prompt)
         return
     if args.search:
         tier = _caller_tier(args.tier)
@@ -129,11 +134,15 @@ def cmd_inspect(args, settings: Settings) -> None:
 
 
 def cmd_chat(args, settings: Settings) -> None:
-    from .agent.callers import ContactBook, simulated_caller
+    from .agent.callers import ContactBook
     from .agent.chat import main_loop
+    from .agent.notify import Notifier
     from .agent.session import CallSession
     from .knowledge.store import KnowledgeBase
 
+    kind = _kind(args.kind)
+    if (args.caller or args.phone) and not kind.identifies_caller:
+        raise ConfigError(f"In a {kind.name} conversation the agent can't tell who's speaking. Use --as TIER instead.")
     kb = KnowledgeBase.load(settings)
     contacts = ContactBook.load(settings.path(settings.contacts_file))
     if args.caller:
@@ -149,12 +158,14 @@ def cmd_chat(args, settings: Settings) -> None:
             owner_name=settings.owner.first_name,
         )
     else:
-        caller = simulated_caller(_caller_tier(args.as_tier or "trusted"), channel="text")
+        caller = kind.test_caller(settings, _caller_tier(args.as_tier) if args.as_tier else None)
     live = _live(settings, contacts)
     if live.calendar:
         live.calendar.refresh()
-    session = CallSession(settings, kb, caller, live=live, channel_can_transfer=True)
-    main_loop(settings, session, record=args.record)
+    # With --record it behaves like a real conversation afterwards: record, memory, pushes.
+    notifier = Notifier(settings) if args.record else None
+    session = CallSession(settings, kb, caller, kind=kind, live=live, notifier=notifier, channel_can_transfer=True)
+    main_loop(settings, session)
 
 
 def cmd_status(args, settings: Settings) -> None:
@@ -304,6 +315,14 @@ def cmd_serve(args, settings: Settings) -> None:
         proxy_headers=True,
         forwarded_allow_ips="*",
     )
+
+
+def _kind(name: str):
+    from .agent.conversations import KINDS
+
+    if name not in KINDS:
+        raise ConfigError(f"Unknown conversation type {name!r}. Choose from: {', '.join(KINDS)}.")
+    return KINDS[name]
 
 
 def _caller_tier(value: str) -> Tier:

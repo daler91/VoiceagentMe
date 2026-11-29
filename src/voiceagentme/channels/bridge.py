@@ -31,6 +31,8 @@ import asyncio
 import hmac
 import json
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from loguru import logger
@@ -53,9 +55,10 @@ from pipecat.transports.websocket.fastapi import (
 )
 
 from ..agent.callers import CallerIdentity, simulated_caller, voice_chat_caller
+from ..agent.conversations import CALL, VOICE_CHAT, Conversation
 from ..agent.session import CallSession
 from ..knowledge.tiers import CALLER_TIERS, Tier
-from ..voice.groupchat import VoiceChatControls, VoiceChatOptions
+from ..voice.groupchat import VoiceChatControls
 from ..voice.pipeline import run_call
 from .context import AppContext
 
@@ -74,7 +77,8 @@ class BridgeFrameSerializer(FrameSerializer):
                 audio_out_sample_rate=wire_sample_rate,
             )
         )
-        # Set for desktop sessions, which accept typed lines and the auto-answer switch.
+        # Set when the client is the owner's own (see ClientProfile.owner_controls): it may
+        # send typed lines and flip the auto-answer switch.
         self._controls = controls
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
@@ -99,7 +103,7 @@ class BridgeFrameSerializer(FrameSerializer):
                 return None
             return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
         if self._controls is None:
-            return None  # only desktop sessions take control messages
+            return None  # only the owner's own client may send control messages
         try:
             message = json.loads(data)
         except json.JSONDecodeError:
@@ -113,6 +117,52 @@ class BridgeFrameSerializer(FrameSerializer):
         if kind == "interrupt":
             return InterruptionWorkerFrame()
         return None
+
+
+def _tier_from(start: dict, key: str, default: Tier | str) -> Tier:
+    tier = Tier.parse(str(start.get(key) or default))
+    if tier not in CALLER_TIERS:
+        raise ValueError(f"{key} must be public, contacts, or trusted")
+    return tier
+
+
+def _from_contacts(ctx: AppContext, channel: str, start: dict) -> CallerIdentity:
+    """The usual case: the client says who is on the line, and contacts.yaml says who that is."""
+    contacts = ctx.contacts()
+    owner = ctx.settings.owner.first_name
+    if participants := start.get("participants"):
+        members = [(str(p.get("id", "")), p.get("name")) for p in participants if isinstance(p, dict)]
+        return contacts.identify_group(channel, members, owner_name=owner)
+    caller = start.get("caller") or {}
+    return contacts.identify_platform(channel, caller.get("id"), caller.get("name"), owner_name=owner)
+
+
+def _owner_chosen_tier(ctx: AppContext, channel: str, start: dict) -> CallerIdentity:
+    """Your own account in a group voice chat: you choose what the chat may hear."""
+    return voice_chat_caller(_tier_from(start, "tier", ctx.settings.voice_chat.default_tier))
+
+
+def _test_tier(ctx: AppContext, channel: str, start: dict) -> CallerIdentity:
+    """The browser page is for you, testing what different callers would hear."""
+    return simulated_caller(_tier_from(start, "test_tier", "public"), channel=channel)
+
+
+@dataclass(frozen=True)
+class ClientProfile:
+    """How the bridge treats one kind of client: what conversation it's in, how to work out
+    who's on the line, and whether the client is the owner's own (so it may send typed
+    lines and switches). A new client type that needs special handling is a row below."""
+
+    kind: Conversation
+    identify: Callable[[AppContext, str, dict], CallerIdentity]
+    owner_controls: bool = False
+
+
+PROFILES = {
+    "desktop": ClientProfile(VOICE_CHAT, _owner_chosen_tier, owner_controls=True),
+    "web": ClientProfile(CALL, _test_tier),
+}
+DEFAULT_PROFILE = ClientProfile(CALL, _from_contacts)  # discord, and anything else you connect
 
 
 class BridgeChannel:
@@ -150,61 +200,38 @@ class BridgeChannel:
             return
 
         channel = str(start.get("channel") or "bridge")
-        settings = self.ctx.settings
+        profile = PROFILES.get(channel, DEFAULT_PROFILE)
         try:
-            caller = self._identify(channel, start)
+            caller = profile.identify(self.ctx, channel, start)
         except ValueError as e:
             await _close(websocket, str(e))
             return
+        controls = VoiceChatControls(auto_answer=bool(start.get("auto_answer", True))) if profile.owner_controls else None
 
-        voice_chat = None
-        if channel == "desktop":
-            controls = VoiceChatControls(auto_answer=bool(start.get("auto_answer", True)))
-            voice_chat = VoiceChatOptions(
-                names=settings.voice_chat.names(settings.owner),
-                follow_up_seconds=settings.voice_chat.follow_up_seconds,
-                controls=controls,
-            )
-        session = CallSession(settings, self.ctx.knowledge.get(), caller, live=self.ctx.live, voice_chat=voice_chat is not None)
+        session = CallSession(
+            self.ctx.settings,
+            self.ctx.knowledge.get(),
+            caller,
+            kind=profile.kind,
+            live=self.ctx.live,
+            notifier=self.ctx.notifier,
+        )
         transport = FastAPIWebsocketTransport(
             websocket=websocket,
             params=FastAPIWebsocketParams(
                 audio_in_enabled=True,
                 audio_out_enabled=True,
                 add_wav_header=False,
-                serializer=BridgeFrameSerializer(sample_rate, controls=voice_chat.controls if voice_chat else None),
+                serializer=BridgeFrameSerializer(sample_rate, controls=controls),
             ),
         )
         await run_call(
             transport,
             session,
-            settings,
-            self.ctx.notifier,
             audio_in_sample_rate=PIPELINE_IN_RATE,
             audio_out_sample_rate=PIPELINE_OUT_RATE,
-            voice_chat=voice_chat,
+            controls=controls,
         )
-
-    def _identify(self, channel: str, start: dict) -> CallerIdentity:
-        owner = self.ctx.settings.owner.first_name
-        if channel == "desktop":
-            # Your own account in a group voice chat: you choose what the chat may hear.
-            tier = Tier.parse(str(start.get("tier") or self.ctx.settings.voice_chat.default_tier))
-            if tier not in CALLER_TIERS:
-                raise ValueError("tier must be public, contacts, or trusted")
-            return voice_chat_caller(tier)
-        if channel == "web":
-            # The browser page is for you, testing what different callers would hear.
-            tier = Tier.parse(str(start.get("test_tier") or "public"))
-            if tier not in CALLER_TIERS:
-                raise ValueError("test_tier must be public, contacts, or trusted")
-            return simulated_caller(tier, channel="web")
-        contacts = self.ctx.contacts()
-        if participants := start.get("participants"):
-            members = [(str(p.get("id", "")), p.get("name")) for p in participants if isinstance(p, dict)]
-            return contacts.identify_group(channel, members, owner_name=owner)
-        caller = start.get("caller") or {}
-        return contacts.identify_platform(channel, caller.get("id"), caller.get("name"), owner_name=owner)
 
 
 async def _close(websocket: WebSocket, reason: str) -> None:

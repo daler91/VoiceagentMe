@@ -26,7 +26,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
 from pipecat.tests.utils import run_test  # noqa: E402
 from test_channels import FakeLLM, FakeTTS, PassThrough  # noqa: E402
 
-from voiceagentme.agent import CallSession  # noqa: E402
+from voiceagentme.agent import VOICE_CHAT, CallSession  # noqa: E402
 from voiceagentme.agent.callers import voice_chat_caller  # noqa: E402
 from voiceagentme.channels import server as server_module  # noqa: E402
 from voiceagentme.channels.bridge import BridgeFrameSerializer  # noqa: E402
@@ -131,7 +131,7 @@ def test_trim_history_keeps_context_and_cuts_at_a_user_turn():
 
 
 def test_voice_chat_session(settings):
-    session = CallSession(settings, KnowledgeBase.load(settings), voice_chat_caller(Tier.CONTACTS), voice_chat=True)
+    session = CallSession(settings, KnowledgeBase.load(settings), voice_chat_caller(Tier.CONTACTS), kind=VOICE_CHAT)
     assert "group voice chat on Alex's own account" in session.system_prompt
     assert "[quiet]" in session.system_prompt and "end_call" not in session.system_prompt
     assert [t.name for t in session.tools] == ["take_message"]

@@ -1,15 +1,16 @@
-"""Group voice chats: speaking for you in a channel full of people.
+"""Group voice chats: the pipeline stages for speaking in a channel full of people.
 
-Most of what's said in a group chat isn't for you, so this mode differs from a call:
+Most of what's said in a group chat isn't for the agent, so these stages are added when a
+conversation type asks to be addressed by name (see turns.py: AddressedByName):
 
   - Pipecat's wake-phrase strategy only starts a turn when someone says your name, then
-    keeps listening for follow-ups for voice_chat.follow_up_seconds. Side chatter neither
-    triggers a reply nor cuts the agent off mid-sentence.
+    keeps listening for follow-ups for a while. Side chatter neither triggers a reply nor
+    cuts the agent off mid-sentence.
   - That strategy drops whatever was said before your name, so OverheardLog keeps its own
     rolling log of the chat, and ChatGate hands the recent part to the model as <overheard>.
-  - In the follow-up window, the model may decide something wasn't for it and answer
-    [quiet]; QuietFilter makes sure that's never spoken.
-  - VoiceChatControls is flipped from the desktop client: auto-answer on or off.
+  - In the follow-up window, the model may decide something wasn't for it and answer with
+    the conversation type's quiet marker; QuietFilter makes sure that's never spoken.
+  - VoiceChatControls is flipped from the owner's client: auto-answer on or off.
   - Both filters send transcript lines to the client, so you can see what's said and what
     the agent said for you.
 """
@@ -32,23 +33,16 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-QUIET = "[quiet]"
+from ..agent.conversations.voice_chat import QUIET
+
 OVERHEARD_TAG = "<overheard>"
 
 
 @dataclass
 class VoiceChatControls:
-    """Settings the desktop client can change mid-session."""
+    """Settings the owner's client can change mid-session."""
 
     auto_answer: bool = True
-
-
-@dataclass
-class VoiceChatOptions:
-    names: list[str]  # wake names: your first name, nicknames
-    follow_up_seconds: float
-    controls: VoiceChatControls
-    max_messages: int = 60  # older conversation is trimmed from the model's context
 
 
 class Overheard:
@@ -130,10 +124,11 @@ class ChatGate(FrameProcessor):
 
 
 class QuietFilter(FrameProcessor):
-    """Between the LLM and TTS: drops replies that are just [quiet], reports what was said."""
+    """Between the LLM and TTS: drops replies that are just the quiet marker, reports what was said."""
 
-    def __init__(self, *, send_transcripts: bool = True):
+    def __init__(self, marker: str = QUIET, *, send_transcripts: bool = True):
         super().__init__()
+        self._marker = marker.lower()
         self._send_transcripts = send_transcripts
         self._reset()
 
@@ -157,8 +152,8 @@ class QuietFilter(FrameProcessor):
             return
         elif isinstance(frame, LLMFullResponseEndFrame):
             pending = self._buffer.strip().lower()
-            # A reply that ends partway into "[quiet]" (or is it) stays unspoken.
-            if self._state == "deciding" and pending and not _is_quiet(pending) and not QUIET.startswith(pending):
+            # A reply that ends partway into the marker (or is it) stays unspoken.
+            if self._state == "deciding" and pending and not self._is_quiet(pending) and not self._marker.startswith(pending):
                 await self._flush()
             if self._spoken and self._send_transcripts:
                 await self.push_frame(transcript_message("you", "".join(self._spoken).strip()))
@@ -174,20 +169,19 @@ class QuietFilter(FrameProcessor):
             return
         self._buffer += frame.text
         probe = self._buffer.lstrip().lower()
-        if _is_quiet(probe):
+        if self._is_quiet(probe):
             self._state = "dropping"
-        elif not QUIET.startswith(probe):
+        elif not self._marker.startswith(probe):
             await self._flush()
+
+    def _is_quiet(self, text: str) -> bool:
+        return text.strip().lower().startswith(self._marker)
 
     async def _flush(self) -> None:
         self._state = "speaking"
         self._spoken.append(self._buffer)
         await self.push_frame(LLMTextFrame(text=self._buffer))
         self._buffer = ""
-
-
-def _is_quiet(text: str) -> bool:
-    return text.strip().lower().startswith(QUIET)
 
 
 def trim_history(messages: list, max_messages: int) -> list | None:
