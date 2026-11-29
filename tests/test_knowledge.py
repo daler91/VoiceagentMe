@@ -67,6 +67,24 @@ def test_unknown_marker_is_an_error():
         parse_sections(doc("# A\n<!-- tier: trustd -->\nsecret"), Tier.PUBLIC)
 
 
+def test_a_misplaced_marker_is_an_error_not_a_leak():
+    # A marker above a heading belongs to the section before it. Taking it that way would
+    # leave "Health" at the file's default tier, so it's refused instead.
+    above_the_heading = "## Work\nAt Fieldnote.\n<!-- tier: private -->\n## Health\nSecret.\n"
+    with pytest.raises(ValueError, match="'Work': a tier marker after the section's text"):
+        parse_sections(doc(above_the_heading), Tier.CONTACTS)
+    two = "## Work\n<!-- tier: public -->\n<!-- tier: private -->\nAt Fieldnote.\n"
+    with pytest.raises(ValueError, match="2 tier markers in one section"):
+        parse_sections(doc(two), Tier.CONTACTS)
+    with pytest.raises(ValueError, match="after the section's text"):
+        parse_sections(doc("## Work\nAt Fieldnote. <!-- tier: private -->\n"), Tier.CONTACTS)
+
+    # Where it's meant to go: on the heading line, or under it before the text (blank lines are fine).
+    fine = "## Work <!-- tier: public -->\nAt Fieldnote.\n\n## Health\n\n<!-- tier: private -->\n\nSecret.\n"
+    work, health = parse_sections(doc(fine), Tier.CONTACTS)
+    assert (work.tier, health.tier) == (Tier.PUBLIC, Tier.PRIVATE)
+
+
 def test_headings_inside_code_fences_are_not_sections():
     sections = parse_sections(doc("# Real\n```\n# not a heading\n```\n"), Tier.PUBLIC)
     assert [s.title for s in sections] == ["Real"]

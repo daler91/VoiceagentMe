@@ -1,7 +1,7 @@
 """Split documents into heading-delimited sections and resolve each one's privacy tier.
 
 Mark a section (and everything nested under it) with an HTML comment, either on the
-heading line or anywhere in the section's own text:
+heading line or under it, before the section's text:
 
     ## Family <!-- tier: trusted -->
 
@@ -14,6 +14,11 @@ heading the caller can't see is left out too, so headings never leak private top
 
 An unknown tier name is an error rather than a warning: silently ignoring a typo like
 `trustd` could expose the section at its parent's (possibly public) tier.
+
+So is a marker in the wrong place. One written after a section's text, such as just above
+the next heading, belongs to the section it follows, not the one it was probably meant
+for, which would be left at a more open tier. Rather than guess, a marker after the text
+and a second marker in the same section are both rejected with the place to fix.
 """
 
 from __future__ import annotations
@@ -60,6 +65,17 @@ class _Open:
     lines: list[str] = field(default_factory=list)
 
 
+def _marker_after_text(lines: list[str]) -> bool:
+    """Whether a tier marker comes after (or on the same line as) any of the section's text."""
+    seen_text = False
+    for line in lines:
+        text = TIER_MARKER_RE.sub("", line).strip()
+        if TIER_MARKER_RE.search(line) and (seen_text or text):
+            return True
+        seen_text = seen_text or bool(text)
+    return False
+
+
 def parse_sections(doc: SourceDocument, default_tier: Tier, start_order: int = 0) -> list[Section]:
     doc_name = doc.path.as_posix()
     doc_tier = doc.default_tier or default_tier
@@ -73,11 +89,17 @@ def parse_sections(doc: SourceDocument, default_tier: Tier, start_order: int = 0
         markers = TIER_MARKER_RE.findall(open_section.heading_line) + TIER_MARKER_RE.findall(raw)
         parent_tier = stack[-1].tier if stack else doc_tier
         tier = parent_tier
+        where = open_section.title or "(top of file)"
+        if len(markers) > 1 or _marker_after_text(open_section.lines):
+            problem = f"{len(markers)} tier markers in one section" if len(markers) > 1 else "a tier marker after the section's text"
+            raise ValueError(
+                f"{doc_name}, section {where!r}: {problem}. A marker covers the section it's written in, so "
+                "put it on the heading line or right under the heading it's for, never above a heading."
+            )
         if markers:
             try:
                 tier = Tier.parse(markers[0])
             except ValueError as e:
-                where = open_section.title or "(top of file)"
                 raise ValueError(f"{doc_name}, section {where!r}: {e}") from None
         heading = None
         if open_section.level > 0 and open_section.title is not None:

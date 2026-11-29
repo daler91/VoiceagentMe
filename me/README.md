@@ -35,8 +35,8 @@ contain your trusted notes, so no clever question can get them out.
 
 Most specific wins:
 
-1. **A section marker**, on the heading line or anywhere in the section's own text. It
-   applies to that section and everything nested under it:
+1. **A section marker**, on the heading line or right under it, before the section's
+   text. It applies to that section and everything nested under it:
 
    ```markdown
    ## Family <!-- tier: trusted -->
@@ -63,8 +63,11 @@ Most specific wins:
    everything else.
 
 A misspelled tier (`<!-- tier: trustd -->`) stops `ingest` with an error instead of being
-ignored, because ignoring it could expose the section at its parent's tier. Aliases work
-too: `everyone` = public, `friends` = contacts, `family` = trusted, `secret` = private.
+ignored, because ignoring it could expose the section at its parent's tier. So does a
+marker in the wrong place: one written *above* a heading belongs to the section before it,
+which would leave the section you meant at a more open tier, so it's refused and the error
+says where. Aliases work too: `everyone` = public, `friends` = contacts, `family` = trusted,
+`secret` = private.
 
 ## What to write
 
