@@ -167,8 +167,15 @@ class ServerConfig(_Model):
     port: int = 8000
 
 
+class StorageConfig(_Model):
+    # One file holds your status, your call history, and the messages people left.
+    # To back those up, copy it (or the whole data/ folder).
+    path: Path = Path("data/voiceagentme.db")
+
+
 class NotifyConfig(_Model):
-    # Every call gets a Markdown record here: transcript, messages taken, summary.
+    # Every call also gets a Markdown record here, for reading: transcript, messages
+    # taken, summary. The database above is what the app itself uses.
     calls_dir: Path = Path("data/calls")
     # Optional push notifications. Discord/Slack webhook URLs and ntfy.sh topics work.
     webhook_url: str | None = None
@@ -182,6 +189,7 @@ class NotifyConfig(_Model):
 
 class StatusConfig(_Model):
     # Your live status lines ("Driving to Dallas, back tonight"). See docs/live-context.md.
+    # Where versions before the database kept them. Only read once, to bring them over.
     file: Path = Path("data/status.json")
     # Who hears a status line when you don't say.
     default_tier: TierField = Tier.CONTACTS
@@ -210,8 +218,10 @@ class CalendarConfig(_Model):
 
 
 class MemoryConfig(_Model):
-    # Remember each caller's recent calls and the messages they left that are still open.
+    # Tell the agent about each caller's recent calls and the messages they left that
+    # are still open. (Your own list of messages works either way.)
     enabled: bool = True
+    # Where versions before the database kept this. Only read once, to bring it over.
     dir: Path = Path("data/memory")
     max_calls: int = 5
     days: int = 30
@@ -274,6 +284,7 @@ class Settings(_Model):
     bridge: BridgeConfig = Field(default_factory=BridgeConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
     status: StatusConfig = Field(default_factory=StatusConfig)
     calendar: CalendarConfig = Field(default_factory=CalendarConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

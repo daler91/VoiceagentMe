@@ -1,6 +1,5 @@
 """Live status, calendar, memory across calls, and the code word."""
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,6 +9,7 @@ from helpers import use
 from voiceagentme.agent import (
     CALL,
     VOICE_CHAT,
+    CallLog,
     CallSession,
     ContactBook,
     simulated_caller,
@@ -23,6 +23,7 @@ from voiceagentme.agent.timefmt import parse_duration, parse_until, zone
 from voiceagentme.agent.tools import TAKE_MESSAGE
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import KnowledgeBase, Tier
+from voiceagentme.storage import Store
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "me" / "about-me.example.md"
 CHICAGO = zone("America/Chicago")
@@ -145,7 +146,7 @@ def test_durations_and_times():
 
 
 def test_status_lines_by_tier_and_expiry(tmp_path):
-    board = StatusBoard(tmp_path / "status.json")
+    board = StatusBoard(Store(tmp_path / "app.db"))
     board.set("Busy today", Tier.PUBLIC, now=NOW)
     board.set("At the hospital with Mom, back tonight", Tier.TRUSTED, expires_at=NOW + timedelta(hours=3), now=NOW)
 
@@ -155,7 +156,7 @@ def test_status_lines_by_tier_and_expiry(tmp_path):
     later = NOW + timedelta(hours=4)
     assert board.for_caller(Tier.TRUSTED, later).text == "Busy today"  # trusted line expired
 
-    reloaded = StatusBoard(tmp_path / "status.json")  # the server re-reads the file per call
+    reloaded = StatusBoard(Store(tmp_path / "app.db"))  # another process: the server reads it for every call
     line = reloaded.for_caller(Tier.TRUSTED, NOW)
     assert line.describe(CHICAGO, NOW + timedelta(minutes=30)) == (
         "Your current status (set 30 minutes ago, until 3:00 PM): At the hospital with Mom, back tonight"
@@ -212,12 +213,21 @@ def test_calendar_falls_back_to_cached_copy(tmp_path):
 # --- memory -------------------------------------------------------------------------------
 
 
+def hang_up(session, summary=None, *, started=None) -> CallLog:
+    """End a call and file it, the way the end of a real one does."""
+    if started:
+        session.started_at = started
+    session.finish([])
+    log = CallLog(session.settings)
+    log.save(session, summary)
+    return log
+
+
 def test_memory_across_channels_and_open_messages(settings, kb, book, monkeypatch):
     live = live_context(settings, book, monkeypatch)
     phone_call = CallSession(settings, kb, book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-A"), live=live)
     use(phone_call, "take_message", {"message": "Is Sunday dinner still on?", "urgency": "normal"})
-    phone_call.started_at = NOW - timedelta(days=1)
-    live.memory.remember(phone_call, "Elena asked whether Sunday dinner is still on.")
+    log = hang_up(phone_call, "Elena asked whether Sunday dinner is still on.", started=NOW - timedelta(days=1))
 
     # A day later she calls on Discord: same person, same history.
     discord_call = CallSession(settings, kb, book.identify_platform("discord", "42"), live=live, now=NOW)
@@ -225,35 +235,87 @@ def test_memory_across_channels_and_open_messages(settings, kb, book, monkeypatc
     assert "Yesterday at 12:00 PM, phone: Elena asked whether Sunday dinner is still on." in context
     assert '"Is Sunday dinner still on?" (left yesterday)' in context
 
-    [message] = live.memory.open_messages()
+    [message] = log.open_messages()
     assert message.caller == "Elena Rivera"
-    assert live.memory.mark_done([message.id]) == 1
+    assert log.mark_done([message.id]) == 1
     after = CallSession(settings, kb, book.identify_platform("discord", "42"), live=live, now=NOW).call_context
     assert "You've dealt with the messages they left." in after
-    assert live.memory.open_messages() == []
+    assert log.open_messages() == []
+
+
+def test_a_call_without_a_summary_is_still_described(settings, kb, book, monkeypatch):
+    live = live_context(settings, book, monkeypatch)
+    mom = book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-A")
+    quick = CallSession(settings, kb, mom, live=live)
+    quick.ended_at = NOW - timedelta(days=2) + timedelta(seconds=100)
+    quick.started_at = NOW - timedelta(days=2)
+    CallLog(settings).save(quick)  # no summary was written (summaries off, or Claude was down)
+    left_one = CallSession(settings, kb, mom, live=live)
+    use(left_one, "take_message", {"message": "Bring the ladder back", "urgency": "low"})
+    hang_up(left_one, started=NOW - timedelta(days=1))
+
+    context = CallSession(settings, kb, mom, live=live, now=NOW).call_context
+    assert "Yesterday at 12:00 PM, phone: Left a message: Bring the ladder back" in context
+    assert "phone: A call of about 2 minutes; no summary was written." in context
 
 
 def test_unknown_callers_are_remembered_only_with_a_message(settings, kb, book, monkeypatch):
     live = live_context(settings, book, monkeypatch)
+    number = "phone:+15557778888"
     spam = CallSession(settings, kb, book.identify_phone("+15557778888"), live=live)
-    live.memory.remember(spam, "Car warranty robocall.")
-    assert live.memory._files() == []
+    log = hang_up(spam, "Car warranty robocall.")
+    assert len(log.recent()) == 1  # the call is on record...
+    assert live.memory.recent_calls(number, datetime.now(UTC)) == []  # ...but it isn't something the agent brings up
     recruiter = CallSession(settings, kb, book.identify_phone("+15557778888"), live=live)
     use(recruiter, "take_message", {"message": "Design director role, call back", "urgency": "low"})
-    live.memory.remember(recruiter, "A recruiter called.")
-    assert [m.text for m in live.memory.open_messages()] == ["Design director role, call back"]
+    hang_up(recruiter, "A recruiter called.")
+    assert [m.text for m in log.open_messages()] == ["Design director role, call back"]
+    assert [call.summary for call in live.memory.recent_calls(number, datetime.now(UTC))] == ["A recruiter called."]
 
 
 def test_memory_needs_a_verified_caller(settings, kb, book, monkeypatch):
     live = live_context(settings, book, monkeypatch)
     verified = CallSession(settings, kb, book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-A"), live=live)
-    live.memory.remember(verified, "Talked about the garden.")
-    spoofable = CallSession(settings, kb, book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-C"), live=live)
+    hang_up(verified, "Talked about the garden.", started=NOW - timedelta(days=1))
+    assert "garden" in CallSession(settings, kb, book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-A"), live=live, now=NOW).call_context
+    spoofable = CallSession(settings, kb, book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-C"), live=live, now=NOW)
     assert "garden" not in spoofable.call_context  # neither the history nor her per-person notes
-    old = live.memory._load("contact:elena-rivera")
-    old["calls"][0]["at"] = (NOW - timedelta(days=60)).isoformat()
-    live.memory._save("contact:elena-rivera", old)
-    assert live.memory.recent_calls("contact:elena-rivera", NOW) == []  # older than memory.days
+
+    later = NOW + timedelta(days=60)
+    assert live.memory.recent_calls("contact:elena-rivera", NOW) != []
+    assert live.memory.recent_calls("contact:elena-rivera", later) == []  # older than memory.days by then
+
+
+def test_memory_can_be_turned_off_without_losing_your_messages(settings, kb, book, monkeypatch):
+    settings.memory.enabled = False
+    live = live_context(settings, book, monkeypatch)
+    assert live.memory is None
+    mom = book.identify_phone(MOM, stir_verstat="TN-Validation-Passed-A")
+    call = CallSession(settings, kb, mom, live=live)
+    use(call, "take_message", {"message": "Is Sunday dinner still on?", "urgency": "normal"})
+    log = hang_up(call, "Elena asked about dinner.", started=NOW - timedelta(days=1))
+
+    assert "Sunday dinner" not in CallSession(settings, kb, mom, live=live, now=NOW).call_context  # the agent isn't told
+    assert [m.text for m in log.open_messages()] == ["Is Sunday dinner still on?"]  # you still are
+    settings.memory.enabled = True  # and turning it back on doesn't dig up calls from while it was off
+    assert "Sunday dinner" not in CallSession(settings, kb, mom, live=live_context(settings, book, monkeypatch), now=NOW).call_context
+
+
+def test_messages_from_anyone_real_reach_your_list(settings, kb, book, monkeypatch):
+    """A message isn't only worth listing when the caller could be identified."""
+    live = live_context(settings, book, monkeypatch)
+    message = {"urgency": "normal"}
+    blocked = CallSession(settings, kb, book.identify_phone(""), live=live)  # caller ID withheld
+    use(blocked, "take_message", {**message, "message": "It's Dana, call me"})
+    friends = CallSession(settings, kb, voice_chat_caller(Tier.CONTACTS), kind=VOICE_CHAT, live=live)
+    use(friends, "take_message", {**message, "message": "Tell Alex the trip moved to Sunday"})
+    trying_it_out = CallSession(settings, kb, simulated_caller(Tier.PUBLIC, channel="web"), live=live)
+    use(trying_it_out, "take_message", {**message, "message": "testing, testing"})
+    for session in (blocked, friends, trying_it_out):
+        log = hang_up(session)
+
+    assert [m.text for m in log.open_messages()] == ["It's Dana, call me", "Tell Alex the trip moved to Sunday"]
+    assert [call.test for call in log.recent()].count(True) == 1  # your own test call is on record, marked as one
 
 
 # --- live context in the call -------------------------------------------------------------
@@ -345,8 +407,11 @@ def test_code_word_is_redacted_from_records(settings, kb, book, monkeypatch):
     record = Notifier(settings).call_finished(session).read_text()
     assert "Pineapple" not in record and "[code word]" in record
     assert "- Code word: verified" in record
-    stored = json.dumps(live.memory._load("contact:elena-rivera"))
-    assert "Pineapple" not in stored
+    kept = CallLog(settings).find(session.id)
+    assert kept.code_word_verified and ("caller", "Hi it's Mom. The code word is [code word].") in kept.turns
+    database = settings.path(settings.storage.path)
+    on_disk = b"".join(p.read_bytes() for p in database.parent.glob(database.name + "*"))
+    assert b"Pineapple" not in on_disk and b"pineapple" not in on_disk  # nowhere in the database files either
 
 
 def test_tool_list_follows_the_setup_not_the_caller(settings, kb, book, monkeypatch):

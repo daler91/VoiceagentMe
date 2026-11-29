@@ -73,10 +73,10 @@ What each tier gets, by default (change it under `calendar.detail` in `config/ag
 
 ## Memory across calls
 
-After each call, its summary and any messages go into `data/memory/`, one file per person.
-The next time that person calls, the agent sees their last few calls (`memory.max_calls`
-within `memory.days`) and any messages you haven't dealt with yet. It can say "I got your
-message about Sunday, I haven't gotten to it yet" instead of starting from scratch.
+Every call is kept in the call log, with its summary and any messages. The next time that
+person calls, the agent is told about their last few calls (`memory.max_calls` within
+`memory.days`) and any messages you haven't dealt with yet. It can say "I got your message
+about Sunday, I haven't gotten to it yet" instead of starting from scratch.
 
 - **Contacts have one history across channels.** A phone call and a Discord call from your
   mom are the same thread.
@@ -93,9 +93,29 @@ message about Sunday, I haven't gotten to it yet" instead of starting from scrat
 - **Voicemail is a message too.** When a phone call falls back to voicemail (see
   [reliability.md](reliability.md)), it's listed here with a link to the recording, and the
   agent knows that person left one. The link is for you; the agent never sees it.
-- Unknown callers are remembered only if they leave a message, so spam doesn't pile up.
-- Test calls (the browser page, `voiceagentme chat --as ...`) aren't remembered.
-  `voiceagentme chat --caller Elena --record` is, which is handy for trying it out.
+- **Your list has every real message.** That includes ones from a withheld number and ones
+  taken in a group voice chat, where there's nobody to file a history under.
+- Unknown callers become part of what the agent remembers only if they leave a message, so
+  spam doesn't pile up there. Their calls are still in `voiceagentme calls`.
+- Test calls (the browser page, `voiceagentme chat --as ...`) aren't remembered, and
+  messages left in them stay out of your list. `voiceagentme chat --caller Elena --record`
+  is treated as real, which is handy for trying it out.
+- `memory.enabled: false` stops the agent being told about past calls. Calls are still
+  logged and your messages list still works.
+
+## Your calls
+
+```bash
+voiceagentme calls                      # recent calls, newest first
+voiceagentme calls --search plumber     # where this was said, summarized, or left as a message
+voiceagentme calls --show 9f2c41        # one call in full; the start of its ID is enough
+voiceagentme calls --delete 9f2c41      # remove it for good
+```
+
+Each call is also written as a Markdown page under `data/calls/`, which is handy for
+reading or syncing somewhere. The page is a copy. To really remove a call, use `--delete`:
+it takes the entry, what was said, its messages and the page together, and the agent stops
+bringing that call up.
 
 ## The code word
 
@@ -132,8 +152,12 @@ something private to a spoofer.
 
 | Piece | Code | Data |
 |---|---|---|
-| Status | `agent/status.py` | `data/status.json` |
+| Status | `agent/status.py` | the database, `data/voiceagentme.db` |
 | Calendar | `agent/calendar.py` | `.cache/calendar/` (last good copy) |
-| Memory | `agent/memory.py` | `data/memory/` |
-| Code word | `agent/session.py` (`verify_code_word`), `agent/live.py` | `CODE_WORD` in `.env` |
+| Calls and messages | `agent/records.py` | the database, plus a Markdown copy in `data/calls/` |
+| Memory | `agent/memory.py` | nothing of its own: it reads the call log |
+| Code word | `agent/tools/code_word.py`, `agent/live.py` | `CODE_WORD` in `.env` |
 | Owner API | `channels/owner.py` | |
+
+Everything in the database goes through one module, `storage.py`. To back up your status,
+history and messages, copy `data/`.

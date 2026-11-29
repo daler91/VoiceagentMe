@@ -113,9 +113,6 @@ class OwnerAPI:
     # --- messages ----------------------------------------------------------------------
 
     def list_messages(self) -> dict:
-        memory = self.ctx.live.memory
-        if memory is None:
-            return {"messages": []}
         return {
             "messages": [
                 {
@@ -127,14 +124,11 @@ class OwnerAPI:
                     "link": m.link,
                     "at": m.at.isoformat(),
                 }
-                for m in memory.open_messages()
+                for m in self.ctx.calls.open_messages()
             ]
         }
 
     def mark_done(self, body: DoneRequest) -> dict:
-        memory = self.ctx.live.memory
-        if memory is None:
-            raise HTTPException(status_code=400, detail="Memory is turned off (memory.enabled)")
         if not body.all and not body.ids:
             raise HTTPException(status_code=400, detail='Send {"ids": [...]} or {"all": true}')
-        return {"ok": True, "marked": memory.mark_done(None if body.all else body.ids)}
+        return {"ok": True, "marked": self.ctx.calls.mark_done(None if body.all else body.ids)}

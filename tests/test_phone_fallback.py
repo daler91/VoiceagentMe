@@ -24,6 +24,7 @@ from test_channels import AUTH_TOKEN, BASE, sign  # noqa: E402
 from voice_fakes import Brain, Ear, Line, Voice  # noqa: E402
 
 from voiceagentme.agent import ContactBook  # noqa: E402
+from voiceagentme.agent.database import open_store  # noqa: E402
 from voiceagentme.agent.memory import CallMemory  # noqa: E402
 from voiceagentme.agent.notify import Notifier  # noqa: E402
 from voiceagentme.channels import server as server_module  # noqa: E402
@@ -172,7 +173,7 @@ def test_a_call_claude_cannot_answer_goes_to_voicemail(settings, monkeypatch, pu
     assert message["text"] == "Left a voicemail (1 minute 5 seconds)."
     # ...and next time she calls, the agent knows she left one, but is never handed the link.
     key = ContactBook.load(settings.root / "config" / "contacts.yaml").identify_phone(MOM).key
-    memory = CallMemory(settings.path(settings.memory.dir))
+    memory = CallMemory(open_store(settings))
     context = memory.context_for(key, datetime.now(UTC).astimezone().tzinfo, datetime.now(UTC))
     assert '"Left a voicemail (1 minute 5 seconds)."' in context and "http" not in context
 

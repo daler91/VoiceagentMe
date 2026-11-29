@@ -13,6 +13,7 @@ on this page is that a caller never gets silence or a dropped call, and that you
 | An urgent call is transferred to you and you don't pick up | Voicemail | The voicemail notification |
 | The server is down or unreachable | Voicemail, once you set up Twilio's fallback (below) | An uptime check on `/healthz` |
 | You save a typo into your notes while the server runs | Nothing: calls keep using the last good copy | Notification and server log |
+| The database can't be read or written (a full disk, a damaged file) | Nothing: the call is answered, without your status line or the caller's history | Notification; `voiceagentme check`. Each call's Markdown page is still written |
 
 Set `notify.webhook_url` in `config/agent.yaml`. Without it, problems are only written to
 the call records and the server log.

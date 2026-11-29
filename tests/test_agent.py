@@ -225,7 +225,7 @@ def test_a_message_can_carry_a_link_for_you_that_the_agent_never_sees(settings, 
     from datetime import UTC, datetime
     from zoneinfo import ZoneInfo
 
-    from voiceagentme.agent import TakenMessage
+    from voiceagentme.agent import CallLog, TakenMessage
     from voiceagentme.agent.live import LiveContext
     from voiceagentme.cli import cmd_messages
 
@@ -243,11 +243,10 @@ def test_a_message_can_carry_a_link_for_you_that_the_agent_never_sees(settings, 
 
     assert f"Left a voicemail (42 seconds). {link} (call back: +15551112222)" in record
     assert link in pushed[0][1]
-    [open_message] = live.memory.open_messages()
+    [open_message] = CallLog(settings).open_messages()
     assert open_message.link == link and open_message.text == "Left a voicemail (42 seconds)."
     context = live.memory.context_for(mom.key, ZoneInfo("America/Chicago"), datetime.now(UTC))
     assert "Left a voicemail (42 seconds)." in context and "http" not in context
 
-    monkeypatch.setattr("voiceagentme.cli._live", lambda settings, contacts=None: live)
     cmd_messages(type("Args", (), {"done": None})(), settings)
     assert f"Elena Rivera: Left a voicemail (42 seconds).  {link}  (call back: +15551112222)" in capsys.readouterr().out

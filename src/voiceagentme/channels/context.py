@@ -1,4 +1,4 @@
-"""Shared state for the server: settings, knowledge, contacts, notifications."""
+"""Shared state for the server: settings, knowledge, contacts, the call log, notifications."""
 
 from __future__ import annotations
 
@@ -16,12 +16,13 @@ class AppContext:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.notifier = Notifier(settings)
+        self.calls = self.notifier.calls  # every conversation, and the messages left in them
         self.knowledge = KnowledgeProvider(settings, on_problem=self.report)
         self._contacts_path = settings.path(settings.contacts_file)
         self._contacts_mtime: int | None = None
         self._contacts_loaded = False
         self._contacts = ContactBook()
-        self.live = LiveContext(settings, contacts=self.contacts)
+        self.live = LiveContext(settings, contacts=self.contacts, store=self.calls.store)
 
     def report(self, problem: str) -> None:
         """Tell the owner something is broken, without making a call wait on the notification."""

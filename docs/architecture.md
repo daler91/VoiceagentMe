@@ -7,9 +7,11 @@ channels/   how a call arrives      Twilio webhooks + media stream, the audio br
    │
 voice/      real-time audio          Pipecat: VAD → STT → Claude → TTS, barge-in, prewarm
    │
-agent/      the persona              caller → tier, conversation types, tools, session, records, text chat
+agent/      the persona              caller → tier, conversation types, tools, session, call log, text chat
    │
 knowledge/  what it knows about you  documents → sections + tiers → chunks, index, profiles
+
+storage.py  what it has to remember  one SQLite database, used by agent/ and nothing above it
 ```
 
 `knowledge` and `agent` have no real-time dependencies. That's why `voiceagentme chat` works
@@ -85,10 +87,32 @@ Adding either is covered in [extending.md](extending.md).
    `end_call` speaks a goodbye and ends the pipeline gracefully. `transfer_call` speaks a line,
    ends the stream, and Twilio's `<Connect action>` callback dials your real number.
    `lookup_about_me` searches your notes (retrieval mode only).
-6. **After** (`agent/notify.py`). The transcript comes from the conversation context, with
-   the code word redacted. A Markdown record goes to `data/calls/`, optionally with a short
-   summary from Claude; the summary and messages go into the caller's memory
-   (`data/memory/`); and a push notification goes to your webhook.
+6. **After** (`agent/notify.py`, `agent/records.py`). The transcript comes from the
+   conversation context, with the code word redacted. The call goes into the call log,
+   optionally with a short summary from Claude: one entry in the database, and a Markdown
+   copy in `data/calls/` for reading. A push notification goes to your webhook.
+
+## What it remembers
+
+Everything the app has to keep lives in one SQLite file, behind one module (`storage.py`):
+your status lines, every call with what was said, and the messages people left. The
+server and the command line use it at the same time.
+
+- **One record, several readers.** A call is saved once. Your messages list, what the agent
+  is told about a caller's earlier calls (`agent/memory.py`), `voiceagentme calls --search`,
+  and anything added later (a dashboard, retention rules) are queries over the same rows.
+- **Only `storage.py` knows SQL.** The rest of the app passes plain `Call`, `Message` and
+  `StatusRow` objects, so the layout can change in one place. Changes are numbered steps
+  (`MIGRATIONS`) that each database applies once, the next time it's opened.
+- **Not everything is in it.** Caches that can be rebuilt (distilled profiles, token
+  counts, the calendar copy) stay in `.cache/`, so wiping one never costs the other. The
+  Markdown pages in `data/calls/` are a copy for reading, written from the same record.
+- **Calls don't depend on it.** If the database can't be read, a call goes ahead without
+  your status line and the caller's history; if it can't be written, the Markdown page is
+  still written and you're told.
+
+Calls in progress are not in the database: they're in the server's memory, which is why
+this runs as one process (see [reliability.md](reliability.md)).
 
 ## When something fails
 
@@ -177,5 +201,6 @@ from a characters-per-token estimate otherwise.
 | Change how turns are taken | A strategy in `voice/turns.py`, selected from the type's `Listening` policy |
 | Semantic search | Replace `knowledge/search.py: BM25Index` with an embedding index of the same shape |
 | Different notification targets | `agent/notify.py: Notifier._push` |
+| Do something with past calls (a dashboard, an export, retention rules) | A query in `storage.py`, offered through `agent/records.py: CallLog` |
 | Change what a failing call does | The type's `trouble()`, the wording under `trouble:` and `phone.voicemail:` in `config/agent.yaml`, or what your channel does with `session.failure` |
 | Change how it talks | The persona in `agent/conversations/call.py` or `voice_chat.py`, the shared rules in `agent/prompt.py`, `config/agent.yaml` greetings, and the "How I talk" section of your notes |

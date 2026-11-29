@@ -12,6 +12,7 @@ from voiceagentme.agent import (
     CALL,
     KINDS,
     VOICE_CHAT,
+    CallLog,
     CallSession,
     ContactBook,
     simulated_caller,
@@ -199,13 +200,15 @@ def test_recording_a_chat_goes_through_the_sessions_notifier(settings, book, mon
 
     unrecorded = CallSession(settings, kb, caller, live=live)
     scripted_chat(unrecorded, [tool_message("take_message", message), text_message("Got it.")], ["tell Alex to call me"], monkeypatch)
-    assert not (settings.root / "data").exists()
+    log = CallLog(settings)
+    assert log.recent() == [] and not (settings.root / "data" / "calls").exists()
 
     recorded = CallSession(settings, kb, caller, live=live, notifier=Notifier(settings))
     scripted_chat(recorded, [tool_message("take_message", message), text_message("Got it.")], ["tell Alex to call me"], monkeypatch)
     [record] = (settings.root / "data" / "calls").rglob("*.md")
     assert "Call me when you land" in record.read_text()
-    assert [m.text for m in live.memory.open_messages()] == ["Call me when you land"]
+    assert [m.text for m in log.open_messages()] == ["Call me when you land"]
+    assert [(call.caller_name, call.channel, call.remembered) for call in log.recent()] == [("Elena Rivera", "phone", True)]
 
 
 # --- command line -----------------------------------------------------------------------------

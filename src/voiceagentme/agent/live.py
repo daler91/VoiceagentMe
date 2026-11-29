@@ -17,23 +17,28 @@ import re
 from collections.abc import Callable
 from datetime import datetime
 
+from loguru import logger
+
 from ..config import Settings
 from ..knowledge.tiers import Tier
+from ..storage import StorageError, Store
 from .calendar import CalendarSource
 from .callers import CallerIdentity, ContactBook
+from .database import open_store
 from .memory import CallMemory
 from .status import StatusBoard
 from .timefmt import zone
 
 
 class LiveContext:
-    def __init__(self, settings: Settings, contacts: Callable[[], ContactBook]):
+    def __init__(self, settings: Settings, contacts: Callable[[], ContactBook], store: Store | None = None):
         self.settings = settings
         self.tz = zone(settings.owner.timezone)
-        self.status = StatusBoard(settings.path(settings.status.file))
+        store = store or open_store(settings)
+        self.status = StatusBoard(store)
         self.calendar = CalendarSource.from_settings(settings)
         self.memory = (
-            CallMemory(settings.path(settings.memory.dir), max_calls=settings.memory.max_calls, days=settings.memory.days)
+            CallMemory(store, max_calls=settings.memory.max_calls, days=settings.memory.days)
             if settings.memory.enabled
             else None
         )
@@ -44,10 +49,17 @@ class LiveContext:
         return getattr(self.settings.calendar.detail, tier.value)
 
     def lines_for(self, caller: CallerIdentity, now: datetime) -> list[str]:
-        """Status, schedule, and call history for one caller's call context."""
+        """Status, schedule, and call history for one caller's call context.
+
+        A call can go ahead without any of it, so a database that can't be read costs
+        this call its status line and history, not the call.
+        """
         lines = []
-        if status := self.status.for_caller(caller.tier, now):
-            lines.append(status.describe(self.tz, now))
+        try:
+            if status := self.status.for_caller(caller.tier, now):
+                lines.append(status.describe(self.tz, now))
+        except StorageError as e:
+            logger.error(f"Answering without your status: {e}")
         if self.calendar:
             lines.append(self.calendar.context_summary(self.calendar_detail(caller.tier), self.settings.calendar.context_days, now))
         if history := self.history_for(caller, now):
@@ -59,7 +71,11 @@ class LiveContext:
             return None
         if self.settings.memory.require_verified and not caller.verified:
             return None
-        return self.memory.context_for(caller.key, self.tz, now)
+        try:
+            return self.memory.context_for(caller.key, self.tz, now)
+        except StorageError as e:
+            logger.error(f"Answering without this caller's history: {e}")
+            return None
 
 
 def normalize_words(text: str) -> str:

@@ -34,7 +34,8 @@ connect it to. It answers as you, using a context document you write about yours
   never claims to be human: if someone sincerely asks, it says it's an AI version of you.
 - **Handles calls.** Takes messages (urgent ones are pushed to you during the call),
   politely ends spam calls, and transfers genuinely urgent calls from people you allow.
-  Every call gets a Markdown record with a transcript and summary.
+  Every call is logged with a transcript and summary you can search, and written out as
+  a Markdown page.
 - **Doesn't leave callers hanging.** If a speech provider or Claude fails mid-call, it asks
   the caller to repeat once, then hands phone callers to voicemail and tells you what
   broke. See [docs/reliability.md](docs/reliability.md).
@@ -78,6 +79,7 @@ voiceagentme status "Driving to Dallas, back tonight" --for 3h   # what callers 
 voiceagentme status "In meetings all day" --tier public          # a vaguer line for strangers
 voiceagentme calendar                 # what each tier sees of your calendar (CALENDAR_ICS_URL)
 voiceagentme messages                 # messages callers left; --done <id> when handled
+voiceagentme calls --search plumber   # your past calls; --show <id> reads one, --delete <id> removes it
 ```
 
 - **Calendar:** paste your calendar's secret iCal link into `.env` as `CALENDAR_ICS_URL`.
@@ -167,7 +169,8 @@ config/contacts.yaml        your people (gitignored; start from contacts.example
 me/                         your context documents (gitignored except README + example)
 src/voiceagentme/
   knowledge/                load docs, split sections, tiers, chunk, BM25 search, distill, cache
-  agent/                    callers & tiers, call session, records, text chat,
+  storage.py                the one database: status, calls, what was said, messages
+  agent/                    callers & tiers, call session, call log, text chat,
                             live context: status, calendar, memory, code word
     conversations/          one module per kind of conversation (call, voice chat): prompt, tools, manners
     tools/                  one module per thing the agent can do; chat and voice both run them from here
@@ -177,7 +180,7 @@ src/voiceagentme/
                             audio bridge, /web page, owner API (/owner/status, /owner/messages),
                             access tokens (auth.py)
   checks.py                 is this setup able to take calls? (`voiceagentme check`, and before `serve`)
-  cli.py                    voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calendar
+  cli.py                    voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calls | calendar
   desktop/                  Windows client: headphone loopback in, virtual cable out, typing
 bridges/discord/            Node sidecar: Discord voice channel ⇄ audio bridge
 docs/                       architecture, extending (tools, conversation types), live context, phone,
@@ -210,4 +213,9 @@ More in [docs/architecture.md](docs/architecture.md).
   (`notify.webhook_url`) so you hear when a call fails, and give your Twilio number the
   voicemail fallback for when the server is down. Both are in
   [docs/reliability.md](docs/reliability.md).
+- **Your data is in `data/`.** One database file (`data/voiceagentme.db`) holds your
+  status, call history and messages; `data/calls/` has a Markdown copy of each call.
+  Copy the folder to back it up. To remove a call for good, use
+  `voiceagentme calls --delete <id>`: deleting only the Markdown page leaves the call in
+  the database.
 - **Tests run offline:** `pip install -e '.[voice,dev]' && pytest`.

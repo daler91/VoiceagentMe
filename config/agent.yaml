@@ -77,15 +77,18 @@ server:
   host: 0.0.0.0
   port: 8000
 
+# One file holds your status, call history and messages. Back it up to keep them.
+storage:
+  path: data/voiceagentme.db
+
 notify:
-  calls_dir: data/calls
+  calls_dir: data/calls      # a Markdown copy of each call, for reading
   webhook_url:               # Discord/Slack webhook or https://ntfy.sh/your-topic
   push_on: known_or_messages
   summarize: true
 
 # Live context: see docs/live-context.md
-status:
-  file: data/status.json     # set with `voiceagentme status`, Discord /status, or POST /owner/status
+status:                      # set with `voiceagentme status`, Discord /status, or POST /owner/status
   default_tier: contacts
 
 calendar:                    # turned on by CALENDAR_ICS_URL in .env
@@ -98,8 +101,7 @@ calendar:                    # turned on by CALENDAR_ICS_URL in .env
     trusted: titles
 
 memory:
-  enabled: true
-  dir: data/memory
+  enabled: true              # tell the agent about each caller's earlier calls and open messages
   max_calls: 5               # recent calls shown to the agent per caller
   days: 30
   require_verified: true     # no history for spoofable caller IDs

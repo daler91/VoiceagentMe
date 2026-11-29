@@ -1,4 +1,4 @@
-"""Command line: `voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calendar`."""
+"""Command line: `voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calls | calendar`."""
 
 from __future__ import annotations
 
@@ -70,6 +70,14 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("messages", help="List messages callers left that you haven't dealt with")
     p.add_argument("--done", nargs="+", metavar="ID", help="Mark messages done by ID, or `all`")
     p.set_defaults(func=cmd_messages)
+
+    p = sub.add_parser("calls", help="List, search, read, or delete your recorded calls")
+    p.add_argument("--search", metavar="TEXT", help="Only calls where this was said, summarized or left as a message, or from this caller")
+    p.add_argument("--limit", type=int, default=20, help="How many to list (default 20)")
+    one = p.add_mutually_exclusive_group()
+    one.add_argument("--show", metavar="ID", help="Print one call's full record")
+    one.add_argument("--delete", metavar="ID", help="Remove one call for good: its record, what was said, and its messages")
+    p.set_defaults(func=cmd_calls)
 
     p = sub.add_parser("calendar", help="Show what each kind of caller sees of your calendar")
     p.add_argument("--days", type=int, default=2, help="How many days, starting today (default 2)")
@@ -207,24 +215,79 @@ def cmd_status(args, settings: Settings) -> None:
 
 
 def cmd_messages(args, settings: Settings) -> None:
-    live = _live(settings)
-    if live.memory is None:
-        raise ConfigError("Memory is turned off (memory.enabled in config/agent.yaml).")
+    log, tz = _call_log(settings)
     if args.done:
         ids = None if args.done == ["all"] else args.done
-        count = live.memory.mark_done(ids)
+        count = log.mark_done(ids)
         print(f"Marked {count} message{'s' if count != 1 else ''} done.")
         return
-    messages = live.memory.open_messages()
+    messages = log.open_messages()
     if not messages:
         print("No open messages.")
         return
     for m in messages:
         callback = f"  (call back: {m.callback})" if m.callback else ""
         link = f"  {m.link}" if m.link else ""
-        when = m.at.astimezone(live.tz).strftime("%a %b %d %H:%M")
+        when = m.at.astimezone(tz).strftime("%a %b %d %H:%M")
         print(f"{m.id}  {when}  [{m.urgency}] {m.caller}: {m.text}{link}{callback}")
     print("\nMark one done with: voiceagentme messages --done <id>   (or --done all)")
+
+
+SHORT_ID = 12  # enough of a call's ID to tell it from the others, and to type
+
+
+def cmd_calls(args, settings: Settings) -> None:
+    log, tz = _call_log(settings)
+    if args.show or args.delete:
+        call = _one_call(log, args.show or args.delete)
+        if args.show:
+            print(log.text(call))
+            return
+        log.delete(call.id)
+        when = call.started_at.astimezone(tz).strftime("%a %b %d %H:%M")
+        extra = f" and {len(call.messages)} message{'s' if len(call.messages) != 1 else ''}" if call.messages else ""
+        print(f"Deleted the call from {_who(call)} on {when}: its record, what was said{extra}.")
+        return
+
+    calls = log.recent(search=args.search, limit=args.limit)
+    if not calls:
+        print(f"No calls mention {args.search!r}." if args.search else "No calls recorded yet.")
+        return
+    for call in calls:
+        when = call.started_at.astimezone(tz).strftime("%a %b %d %H:%M")
+        # A call brought in from an earlier version has no length on record.
+        length = f", {call.duration_seconds // 60}m {call.duration_seconds % 60:02d}s" if call.duration_seconds else ""
+        notes = ["test call"] if call.test else []
+        if call.messages:
+            still_open = sum(not m.done for m in call.messages)
+            notes.append(f"{len(call.messages)} message{'s' if len(call.messages) != 1 else ''}, {still_open} open")
+        print(f"{call.id[:SHORT_ID]}  {when}  {_who(call)} ({call.channel}){length}: {call.outcome}" + (f"  [{'; '.join(notes)}]" if notes else ""))
+        if call.problem:
+            print(f"    Problem: {call.problem}")
+        if call.summary:
+            print(f"    {call.summary}")
+    print("\nRead one with: voiceagentme calls --show <id>   (--delete <id> removes it for good)")
+
+
+def _who(call) -> str:
+    return call.caller_name or call.caller_id or "an unknown caller"
+
+
+def _one_call(log, wanted: str):
+    call = log.find(wanted)
+    if call is None:
+        similar = log.similar_ids(wanted)
+        if similar:
+            raise ConfigError(f"{len(similar)} calls have an ID starting {wanted!r}: {', '.join(similar[:5])}. Give more of it.")
+        raise ConfigError(f"No call has an ID starting {wanted!r}. `voiceagentme calls` lists them.")
+    return call
+
+
+def _call_log(settings: Settings):
+    from .agent.records import CallLog
+    from .agent.timefmt import zone
+
+    return CallLog(settings), zone(settings.owner.timezone)
 
 
 def cmd_calendar(args, settings: Settings) -> None:

@@ -1,7 +1,8 @@
-"""After a call: a Markdown record on disk, an optional summary, and push notifications.
+"""After a call: an optional summary, the call log entry, and push notifications.
 
-Push notifications go to notify.webhook_url. Discord and Slack incoming-webhook URLs and
-ntfy.sh topic URLs are recognized; anything else gets a generic JSON body.
+The record itself is the call log's job (agent/records.py). Push notifications go to
+notify.webhook_url. Discord and Slack incoming-webhook URLs and ntfy.sh topic URLs are
+recognized; anything else gets a generic JSON body.
 
 It's also how you hear that something is broken: a call that was cut short by a technical
 problem says so in its record and its notification, and `problem()` reports trouble that
@@ -12,7 +13,6 @@ outage is one notification, not one per caller.
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 import urllib.request
@@ -21,6 +21,7 @@ from pathlib import Path
 from loguru import logger
 
 from ..config import Settings
+from .records import CallLog, title
 from .session import CallSession, TakenMessage
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -36,6 +37,7 @@ as {owner}. Output only the summary."""
 class Notifier:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.calls = CallLog(settings, on_problem=self.problem)
         self._told: dict[str, float] = {}  # problem -> when you were last told about it
         self._told_lock = threading.Lock()
 
@@ -49,14 +51,10 @@ class Notifier:
         summary = None
         if self.settings.notify.summarize and session.transcript:
             summary = self._summarize(session)
-        path = self._write_record(session, summary)
-        if session.live and session.live.memory:
-            try:
-                session.live.memory.remember(session, summary)
-            except Exception as e:
-                logger.warning(f"Couldn't save call {session.id} to memory: {e}")
+        call = self.calls.save(session, summary)
+        path = self.calls.copy_of(call)
         if self._should_push(session):
-            self._push(_title(session), _push_body(session, summary, path))
+            self._push(title(call), _push_body(session, summary, path))
         return path
 
     def problem(self, what: str) -> bool:
@@ -75,52 +73,6 @@ class Notifier:
                 return False
             self._told[problem] = now
             return True
-
-    # --- record ----------------------------------------------------------------------
-
-    def _write_record(self, session: CallSession, summary: str | None) -> Path:
-        started = session.started_at.astimezone()
-        who = session.caller.name or session.caller.caller_id or "unknown"
-        slug = re.sub(r"[^a-z0-9]+", "-", who.lower()).strip("-") or "unknown"
-        folder = self.settings.path(self.settings.notify.calls_dir) / f"{started:%Y-%m-%d}"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{started:%H%M%S}-{slug}-{session.id}.md"
-
-        lines = [
-            f"# {_title(session)}",
-            "",
-            f"- When: {started:%A %B %d, %Y at %H:%M}",
-            f"- Channel: {session.caller.channel}" + (f" ({session.caller.caller_id})" if session.caller.caller_id else ""),
-            f"- Caller: {session.caller.display}",
-            f"- Access level: {session.caller.tier.value}" + (f" ({session.caller.tier_note})" if session.caller.tier_note else ""),
-            f"- Duration: {session.duration_seconds // 60}m {session.duration_seconds % 60}s",
-            f"- Outcome: {session.outcome}",
-        ]
-        if session.failure:
-            lines.append(f"- Problem: {session.failure}")
-        if session.verified_by_code_word:
-            lines.append("- Code word: verified")
-        elif session.code_word_failures:
-            lines.append(f"- Code word: {session.code_word_failures} wrong attempt(s)")
-        lines.append("")
-        if summary:
-            lines += ["## Summary", "", summary, ""]
-        if session.messages:
-            lines += ["## Messages", ""]
-            for m in session.messages:
-                callback = f" (call back: {m.callback_number})" if m.callback_number else ""
-                link = f" {m.link}" if m.link else ""
-                lines.append(f"- **{m.urgency}** from {m.caller_name}: {m.message}{link}{callback}")
-            lines.append("")
-        lines += ["## Transcript", ""]
-        caller_label = session.caller.first_name or "Caller"
-        for role, text in session.transcript:
-            speaker = caller_label if role == "caller" else "You (AI)"
-            lines.append(f"**{speaker}:** {text}")
-            lines.append("")
-        path.write_text("\n".join(lines), encoding="utf-8")
-        logger.info(f"Call record written to {path}")
-        return path
 
     # --- summary -----------------------------------------------------------------------
 
@@ -189,11 +141,6 @@ class Notifier:
                 pass
         except Exception as e:
             logger.warning(f"Push notification failed: {e}")
-
-
-def _title(session: CallSession) -> str:
-    who = session.caller.name or session.caller.caller_id or "an unknown caller"
-    return f"Call from {who} ({session.caller.channel})"
 
 
 def _push_body(session: CallSession, summary: str | None, path: Path) -> str:

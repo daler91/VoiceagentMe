@@ -18,8 +18,8 @@ from .config import Settings
 
 Level = Literal["problem", "warning", "ok"]
 # Areas, so a command can check just what it uses.
-VOICE, YOU, TOKENS, PHONE, NOTIFY = "voice", "you", "tokens", "phone", "notify"
-ALL_AREAS = (VOICE, YOU, TOKENS, PHONE, NOTIFY)
+VOICE, YOU, DATA, TOKENS, PHONE, NOTIFY = "voice", "you", "data", "tokens", "phone", "notify"
+ALL_AREAS = (VOICE, YOU, DATA, TOKENS, PHONE, NOTIFY)
 
 TTS_KEYS = {"cartesia": "CARTESIA_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}
 TTS_NAMES = {"cartesia": "Cartesia", "elevenlabs": "ElevenLabs"}
@@ -75,6 +75,19 @@ def check_setup(settings: Settings, areas: tuple[str, ...] = ALL_AREAS) -> list[
     if not [p for p in documents if p.name.lower() != "readme.md" and ".example." not in p.name]:
         note("warning", YOU, f"No context documents in {source}, so the agent knows nothing about you. Copy me/about-me.example.md to me/about-me.md and make it yours.")
 
+    # --- what it remembers -----------------------------------------------------------------
+    if DATA in areas:
+        from .agent.database import open_store
+        from .storage import StorageError
+
+        try:
+            store = open_store(settings)
+            store.status()
+            note("ok", DATA, f"Your status, call history and messages are kept in {store.path}.")
+        except StorageError as e:
+            # Calls don't depend on it: they're still answered, and still recorded as files.
+            note("warning", DATA, f"{e} Calls will still be answered, but your status, call history and messages list won't work.")
+
     # --- tokens ------------------------------------------------------------------------------
     owner_token, bridge_token = _env("OWNER_TOKEN"), _env("BRIDGE_TOKEN")
     if owner_token and owner_token == bridge_token:
@@ -111,7 +124,7 @@ def check_setup(settings: Settings, areas: tuple[str, ...] = ALL_AREAS) -> list[
     if settings.notify.webhook_url:
         note("ok", NOTIFY, "Notifications are on (notify.webhook_url).")
     else:
-        note("warning", NOTIFY, "notify.webhook_url isn't set, so nothing is pushed to you: messages, voicemail and failures are only written to data/calls.")
+        note("warning", NOTIFY, "notify.webhook_url isn't set, so nothing is pushed to you: messages, voicemail and failures are only saved for you to look up (`voiceagentme messages`, `voiceagentme calls`).")
     return found
 
 
