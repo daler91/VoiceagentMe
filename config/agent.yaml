@@ -51,6 +51,23 @@ phone:
   public_base_url:           # e.g. https://abc123.ngrok.app (where Twilio reaches this server)
   validate_signature: true
   unverified_caller_max_tier: contacts
+  # When the agent can't take or finish a call, Twilio offers the caller voicemail.
+  # Spoken by Twilio's voice, so it works while your speech providers or Claude are down.
+  voicemail:
+    enabled: true
+    prompt: "Sorry, {owner} can't take your call right now. Please leave a message after the beep."
+    thanks: "Thanks. Your message has been saved. Goodbye."
+    voice: ""                # a Twilio voice such as Polly.Joanna-Neural; empty = your account's default
+    language: ""             # e.g. en-US
+    max_seconds: 120
+
+# What a call does when the agent can't hear, think, or speak (docs/reliability.md).
+trouble:
+  answer_timeout_seconds: 10 # no answer this long after the caller stops talking counts as a failure
+  say_again: "Sorry, I missed that. Could you say it again?"   # said after one failure
+  # A second failure in a row ends the call: phone callers go to voicemail, and on
+  # other channels the agent says this first.
+  goodbye: "Sorry, I'm having technical trouble right now. Please try me again in a bit."
 
 bridge:
   enabled: true

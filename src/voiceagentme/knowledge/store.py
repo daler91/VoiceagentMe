@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -206,11 +207,14 @@ def ingest(settings: Settings, *, distill: bool = True, count_tokens: bool = Tru
 class KnowledgeProvider:
     """Hands out a KnowledgeBase, reloading it when your notes or the cache change.
 
-    Lets you edit me/ while the server runs; the next call picks up the changes.
+    Lets you edit me/ while the server runs; the next call picks up the changes. An edit
+    that can't be loaded (a tier marker with a typo, say) doesn't take calls down: the last
+    good copy stays in use, and `on_problem` is told.
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, on_problem: Callable[[str], object] | None = None):
         self.settings = settings
+        self._on_problem = on_problem
         self._fingerprint: tuple | None = None
         self._kb: KnowledgeBase | None = None
 
@@ -224,10 +228,20 @@ class KnowledgeProvider:
         return tuple(stats)
 
     def get(self) -> KnowledgeBase:
-        fingerprint = self._current_fingerprint()
-        if self._kb is None or fingerprint != self._fingerprint:
-            if self._kb is not None:
-                logger.info("Context documents changed; reloading knowledge base")
+        if self._kb is None:  # first load: nothing to fall back on, so let it fail loudly
+            self._fingerprint = self._current_fingerprint()
             self._kb = KnowledgeBase.load(self.settings)
-            self._fingerprint = fingerprint
+            return self._kb
+        try:
+            fingerprint = self._current_fingerprint()
+            if fingerprint != self._fingerprint:
+                # Remembered either way, so a broken edit is reported once, not on every call.
+                self._fingerprint = fingerprint
+                logger.info("Context documents changed; reloading knowledge base")
+                self._kb = KnowledgeBase.load(self.settings)
+        except Exception as e:
+            problem = f"Your context documents changed and couldn't be reloaded, so calls are using the last good copy: {e}"
+            logger.error(problem)
+            if self._on_problem:
+                self._on_problem(problem)
         return self._kb

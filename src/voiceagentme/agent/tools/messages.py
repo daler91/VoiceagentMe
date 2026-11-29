@@ -20,6 +20,9 @@ class TakenMessage:
     callback_number: str
     urgency: str
     taken_at: datetime
+    # Something to open with the message, such as a voicemail recording. Shown to you,
+    # never to the agent.
+    link: str = ""
 
 
 def _take_message(session: CallSession, args: dict[str, Any]) -> ToolOutcome:

@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("pipecat")
 
 from fastapi.testclient import TestClient  # noqa: E402
+from helpers import start_call  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     InterruptionWorkerFrame,
     LLMContextFrame,
@@ -155,10 +156,10 @@ async def test_bridge_serializer_desktop_messages():
 
 
 def test_desktop_bridge_speaks_typed_lines_and_keeps_no_transcript(settings, monkeypatch, fake_services):
-    monkeypatch.setenv("BRIDGE_TOKEN", "right")
+    monkeypatch.setenv("OWNER_TOKEN", "right")
     client = TestClient(server_module.create_app(settings))
     with client.websocket_connect("/bridge/ws") as ws:
-        ws.send_text(json.dumps({"type": "start", "token": "right", "channel": "desktop", "sample_rate": 48000, "tier": "contacts"}))
+        start_call(ws, token="right", channel="desktop", sample_rate=48000, tier="contacts")
         ws.send_bytes(b"\x00\x00" * 960)
         ws.send_text(json.dumps({"type": "say", "text": "Hey everyone, I'm typing tonight"}))
         audio = ws.receive_bytes()
@@ -192,7 +193,7 @@ class FakeAudio:
 def live_server(settings, monkeypatch, fake_services):
     import uvicorn
 
-    monkeypatch.setenv("BRIDGE_TOKEN", "right")
+    monkeypatch.setenv("OWNER_TOKEN", "right")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -252,6 +253,74 @@ def test_desktop_command_needs_your_name(tmp_path, capsys):
     assert "your name is what wakes the agent" in capsys.readouterr().err
 
 
+def test_desktop_command_checks_what_it_needs_before_starting(tmp_path, capsys, monkeypatch):
+    from voiceagentme.cli import main
+
+    for key in ("DEEPGRAM_API_KEY", "CARTESIA_API_KEY", "OWNER_TOKEN", "BRIDGE_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "config").mkdir()
+    config = tmp_path / "config" / "agent.yaml"
+    config.write_text("owner:\n  name: Alex Rivera\n")
+
+    # Running the agent on this computer: a missing key is found now, not mid-chat.
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "desktop"])
+    err = capsys.readouterr().err
+    assert "DEEPGRAM_API_KEY isn't set" in err and "voice.tts.voice_id is empty" in err
+    assert "TWILIO" not in err and "BRIDGE_TOKEN" not in err  # only what a voice chat uses
+
+    # Using an agent that runs elsewhere: it's your client, so it needs the owner token.
+    monkeypatch.setenv("BRIDGE_TOKEN", "not-this-one")
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "desktop", "--server", "wss://agent.example.com/bridge/ws"])
+    assert "Set OWNER_TOKEN" in capsys.readouterr().err
+
+
+async def test_desktop_client_shows_a_problem_and_carries_on():
+    """Claude failing in a voice chat isn't the end of it: you're told, and you can type."""
+
+    class Chat:  # stands in for the connection: one message from the agent, then silence
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.sent:
+                raise StopAsyncIteration
+            self.sent = True
+            return json.dumps({"type": "error", "message": "Claude isn't answering", "fatal": False})
+
+        sent = False
+
+    shown: list[str] = []
+    client = DesktopClient("ws://unused", "t", tier="contacts", audio=FakeAudio(), out=shown.append)
+    client._healthy = True
+    await client._receive(Chat())
+    assert shown == ["[--] Problem: Claude isn't answering. You can still type what to say."]
+    assert client._healthy  # the connection itself is fine
+
+
+async def test_desktop_client_backs_off_from_an_agent_that_cannot_talk(live_server, monkeypatch):
+    from voiceagentme.config import ConfigError
+
+    def no_voice(cfg):
+        raise ConfigError("CARTESIA_API_KEY is not set; it's needed for text-to-speech with Cartesia.")
+
+    monkeypatch.setattr(pipeline_module, "make_tts", no_voice)
+    lines: asyncio.Queue[str] = asyncio.Queue()
+    shown: list[str] = []
+    client = DesktopClient(live_server, "right", tier="contacts", audio=FakeAudio(), read_line=lines.get, out=shown.append)
+    task = asyncio.create_task(client.run())
+
+    await wait_for(lambda: any("Reconnecting" in line for line in shown))
+    await asyncio.sleep(1.2)  # long enough for a second try, if it were retrying every second
+    await lines.put("/quit")
+    await asyncio.wait_for(task, timeout=10)
+
+    problems = [line for line in shown if "Problem:" in line]
+    assert problems == ["[--] Problem: The agent isn't set up to talk: CARTESIA_API_KEY is not set; it's needed for text-to-speech with Cartesia."]
+    assert "[--] Reconnecting in 2s..." in shown  # not hammering an agent that will fail the same way
+
+
 class TranscribingSTT(PassThrough):
     """Pretends a friend spoke: the first bit of audio comes out as one transcription."""
 
@@ -270,10 +339,10 @@ class TranscribingSTT(PassThrough):
 
 def test_chat_transcripts_reach_the_desktop_client(settings, monkeypatch, fake_services):
     monkeypatch.setattr(pipeline_module, "make_stt", lambda cfg, **kw: TranscribingSTT())
-    monkeypatch.setenv("BRIDGE_TOKEN", "right")
+    monkeypatch.setenv("OWNER_TOKEN", "right")
     client = TestClient(server_module.create_app(settings))
     with client.websocket_connect("/bridge/ws") as ws:
-        ws.send_text(json.dumps({"type": "start", "token": "right", "channel": "desktop", "sample_rate": 48000}))
+        start_call(ws, token="right", channel="desktop", sample_rate=48000)
         ws.send_bytes(b"\x00\x00" * 960)
         message = ws.receive_json()
         assert message == {"type": "transcript", "role": "chat", "text": "person 1: we're going hiking saturday"}

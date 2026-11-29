@@ -39,6 +39,7 @@ class OpenMessage:
     urgency: str
     callback: str
     at: datetime
+    link: str = ""  # e.g. a voicemail recording; for you, not shown to the agent
 
 
 class CallMemory:
@@ -70,6 +71,7 @@ class CallMemory:
                         "urgency": m.urgency,
                         "callback": m.callback_number,
                         "done": False,
+                        **({"link": m.link} if m.link else {}),
                     }
                     for m in session.messages
                 ],
@@ -121,6 +123,7 @@ class CallMemory:
                                 urgency=message.get("urgency", "normal"),
                                 callback=message.get("callback", ""),
                                 at=datetime.fromisoformat(call["at"]),
+                                link=message.get("link", ""),
                             )
                         )
         return sorted(found, key=lambda m: m.at)

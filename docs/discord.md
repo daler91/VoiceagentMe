@@ -52,11 +52,13 @@ cd bridges/discord && npm install && npm start        # terminal 2 (Node 22.12+)
 ```
 
 The bridge reads the repo-root `.env`. If the agent runs on another machine, set
-`AGENT_BRIDGE_URL=wss://your-host/bridge/ws`. Both sides need the same `BRIDGE_TOKEN`.
+`AGENT_BRIDGE_URL=wss://your-host/bridge/ws`. Both sides need the same `BRIDGE_TOKEN`: that's
+all the bridge needs to carry calls.
 
 ## Setting your status from Discord
 
-The bridge registers a `/status` command in your server:
+If the bridge also has your `OWNER_TOKEN` (it does when it shares the agent's `.env`), it
+registers a `/status` command in your server:
 
 - `/status set text: Driving to Dallas, back tonight  for: 3h  tier: Your contacts`
 - `/status show` and `/status clear`
@@ -65,6 +67,11 @@ Replies are visible only to you, and only you can use the command: the agent che
 Discord ID against `owner.discord_ids` in `contacts.yaml`. If the command doesn't show up,
 re-invite the bot with the `applications.commands` scope. More about status in
 [live-context.md](live-context.md#status).
+
+The two tokens are separate on purpose. `BRIDGE_TOKEN` lets a bridge bring calls in and
+nothing else; `OWNER_TOKEN` can change your status and read your messages. If you run the
+bridge on a machine you trust less than the agent's, leave `OWNER_TOKEN` out of its `.env`:
+calls work the same and `/status` is simply not offered.
 
 ## How it behaves
 

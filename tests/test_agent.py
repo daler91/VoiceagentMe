@@ -170,3 +170,84 @@ def test_transcript_and_record(settings, kb, tmp_path):
     text = path.read_text()
     assert "Call Bob back" in text and "hi it's Bob" in text
     assert path.is_relative_to(tmp_path / "data" / "calls")
+
+
+# --- hearing that something is broken ---------------------------------------------------------
+
+
+def capture_pushes(monkeypatch) -> list[tuple[str, str]]:
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(Notifier, "_push", lambda self, title, body: sent.append((title, body)))
+    return sent
+
+
+def test_a_problem_is_reported_once_until_it_has_been_quiet_a_while(settings, monkeypatch):
+    from voiceagentme.agent import notify
+
+    pushed = capture_pushes(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock[0])
+    notifier = Notifier(settings)
+
+    assert notifier.problem("Phone calls are being refused") is True
+    assert notifier.problem("Phone calls are being refused") is False  # an outage is one notification
+    assert notifier.problem("Your notes couldn't be reloaded") is True  # a different problem is news
+    clock[0] += notify.PROBLEM_QUIET_SECONDS + 1
+    assert notifier.problem("Phone calls are being refused") is True  # still broken later: say so again
+    assert [title for title, _ in pushed] == ["VoiceagentMe has a problem"] * 3
+
+
+def test_a_failed_call_reaches_you_whoever_it_was_from(settings, kb, monkeypatch):
+    settings.notify.push_on = "messages"  # the quietest setting: normally only calls that left a message
+    pushed = capture_pushes(monkeypatch)
+    notifier = Notifier(settings)
+    stranger = ContactBook(CONTACTS).identify_phone("+15557778888")
+
+    def call(problem=None):
+        session = CallSession(settings, kb, stranger)
+        if problem:
+            session.fail(problem)
+            session.fail("and then everything else fell over")  # only the first reason is kept
+        session.finish([])
+        return notifier.call_finished(session).read_text()
+
+    assert "Problem" not in call() and pushed == []
+    record = call("Claude isn't answering")
+    assert "- Outcome: cut short by a technical problem" in record and "- Problem: Claude isn't answering" in record
+    assert "everything else" not in record
+    assert len(pushed) == 1 and pushed[0][1].startswith("Problem: Claude isn't answering")
+    assert "- Problem: Claude isn't answering" in call("Claude isn't answering") and len(pushed) == 1  # recorded, not re-sent
+    call("Text-to-speech isn't working, so the agent can't speak")
+    assert len(pushed) == 2
+
+
+def test_a_message_can_carry_a_link_for_you_that_the_agent_never_sees(settings, kb, monkeypatch, capsys):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from voiceagentme.agent import TakenMessage
+    from voiceagentme.agent.live import LiveContext
+    from voiceagentme.cli import cmd_messages
+
+    monkeypatch.delenv("CODE_WORD", raising=False)
+    monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
+    pushed = capture_pushes(monkeypatch)
+    book = ContactBook(CONTACTS)
+    live = LiveContext(settings, contacts=lambda: book)
+    mom = book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A")
+    session = CallSession(settings, kb, mom, live=live)
+    link = "https://recordings.example.com/RE123.mp3"
+    session.messages.append(TakenMessage("Elena Rivera", "Left a voicemail (42 seconds).", "+15551112222", "normal", datetime.now(UTC), link=link))
+    session.finish([])
+    record = Notifier(settings).call_finished(session).read_text()
+
+    assert f"Left a voicemail (42 seconds). {link} (call back: +15551112222)" in record
+    assert link in pushed[0][1]
+    [open_message] = live.memory.open_messages()
+    assert open_message.link == link and open_message.text == "Left a voicemail (42 seconds)."
+    context = live.memory.context_for(mom.key, ZoneInfo("America/Chicago"), datetime.now(UTC))
+    assert "Left a voicemail (42 seconds)." in context and "http" not in context
+
+    monkeypatch.setattr("voiceagentme.cli._live", lambda settings, contacts=None: live)
+    cmd_messages(type("Args", (), {"done": None})(), settings)
+    assert f"Elena Rivera: Left a voicemail (42 seconds).  {link}  (call back: +15551112222)" in capsys.readouterr().out

@@ -92,5 +92,8 @@ class VoiceChat(Conversation):
             label_speakers=cfg.label_speakers,
         )
 
+    # trouble(): the default. You're at the keyboard, so a failed answer shows up on your
+    # screen and the chat carries on; you can still type what to say.
+
     def keeps_transcript(self, settings: Settings) -> bool:
         return settings.voice_chat.save_transcripts

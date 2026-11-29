@@ -177,6 +177,7 @@ section is what tells the agent to use it.
 | `context_lines(session)`, `access_line(caller)`, `context_source`, `who_label` | What the per-conversation context says | a caller, by tier |
 | `greeting(settings, caller)` | Its first words; empty to wait | empty |
 | `listening(settings)` | How turns are taken (below) | every utterance, no limits |
+| `trouble(settings)` | What to do when a speech provider or Claude fails (below) | carry on, tell the client |
 | `quiet_marker` | A reply that means "say nothing" | none |
 | `keeps_transcript(settings)`, `always_recorded` | What's kept afterwards | everything |
 | `identifies_caller`, `test_caller(settings, tier)` | Whether callers are known, and a stand-in for the terminal | known |
@@ -195,6 +196,37 @@ section is what tells the agent to use it.
 
 If a new type needs a way of taking turns that these don't describe, add a class next to
 `EveryUtterance` and `AddressedByName` in `voice/turns.py` and pick it in `turn_taking()`.
+
+### When something breaks
+
+`trouble()` returns plain data too, and `voice/health.py` acts on it when the agent can't
+hear, think, or speak:
+
+| `Trouble` field | Meaning |
+|---|---|
+| `answer_seconds` | No answer this long after the other side stops talking counts as a failure. 0: staying silent can be the answer. |
+| `retry_line` | Said after one failure, to get them to repeat. Empty: say nothing. |
+| `give_up_after` | End the conversation after this many failures in a row. 0: never; tell the client and carry on. |
+| `goodbye` | Said before ending, if the voice still works and the channel has nowhere better to send the caller. |
+
+The default suits a conversation whose client is your own, like the voice chat: nothing is
+said, nothing ends, and the client is told. A type where someone is waiting for an answer
+should give up, as `Call` does:
+
+```python
+from .base import Conversation, Listening, Trouble
+
+
+class Voicemail(Conversation):
+    ...
+
+    def trouble(self, settings):
+        return Trouble(answer_seconds=10, retry_line="Sorry, say that again?", give_up_after=2,
+                       goodbye="Sorry, something's wrong on my end. Please call back later.")
+```
+
+What happens after it gives up belongs to the channel: the phone line offers voicemail,
+and bridge clients get an `error` message. See [reliability.md](reliability.md).
 
 ## Connect a new voice system
 

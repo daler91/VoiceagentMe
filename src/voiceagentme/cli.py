@@ -1,4 +1,4 @@
-"""Command line: `voiceagentme ingest | inspect | chat | serve | desktop | status | messages | calendar`."""
+"""Command line: `voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calendar`."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import sys
 
 from loguru import logger
 
+from .checks import ALL_AREAS, VOICE, YOU, check_setup, problems, report
 from .config import ConfigError, Settings, load_settings
 from .knowledge.tiers import CALLER_TIERS, Tier
 from .logs import setup_logging
@@ -38,6 +39,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--kind", default="call", help="Conversation type to try: call or voice_chat (default: call)")
     p.add_argument("--record", action="store_true", help="Write a call record and send notifications, like a real call")
     p.set_defaults(func=cmd_chat)
+
+    p = sub.add_parser("check", help="Check that everything needed to take calls is set up (nothing goes online)")
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("serve", help="Run the server for phone (Twilio), Discord, and browser calls")
     p.add_argument("--host")
@@ -217,8 +221,9 @@ def cmd_messages(args, settings: Settings) -> None:
         return
     for m in messages:
         callback = f"  (call back: {m.callback})" if m.callback else ""
+        link = f"  {m.link}" if m.link else ""
         when = m.at.astimezone(live.tz).strftime("%a %b %d %H:%M")
-        print(f"{m.id}  {when}  [{m.urgency}] {m.caller}: {m.text}{callback}")
+        print(f"{m.id}  {when}  [{m.urgency}] {m.caller}: {m.text}{link}{callback}")
     print("\nMark one done with: voiceagentme messages --done <id>   (or --done all)")
 
 
@@ -260,20 +265,24 @@ def cmd_desktop(args, settings: Settings) -> None:
     if settings.owner.name in ("", "Your Name") or settings.owner.first_name.lower() in ("you", "your"):
         raise ConfigError("Set owner.name and owner.short_name in config/agent.yaml first: your name is what wakes the agent.")
     tier = _caller_tier(args.as_tier) if args.as_tier else settings.voice_chat.default_tier
+    # This is your own client, so it presents the owner token (see channels/auth.py).
+    token = os.environ.get("OWNER_TOKEN", "").strip()
+    if args.server and not token:
+        raise ConfigError("Set OWNER_TOKEN (the same one the agent uses) to connect to it.")
+    if not args.server:
+        # The agent runs on this computer: find a missing key now, not in the middle of a chat.
+        _ready_or_exit(settings, areas=(VOICE, YOU))
     try:
         audio = DesktopAudio(listen=args.listen, speak_into=args.speak_into)
     except AudioDeviceError as e:
         raise ConfigError(str(e)) from None
 
-    token = os.environ.get("BRIDGE_TOKEN", "").strip()
     url = args.server
     if not url:
         if not token:  # a private agent on this computer: any token will do
             token = secrets.token_urlsafe(24)
-            os.environ["BRIDGE_TOKEN"] = token
+            os.environ["OWNER_TOKEN"] = token
         url = _start_local_agent(settings, args.port)
-    elif not token:
-        raise ConfigError("Set BRIDGE_TOKEN (the same one the agent uses) to connect to it.")
 
     names = ", ".join(settings.voice_chat.names(settings.owner))
     print(f"Hearing the chat from:  {audio.listen_name}")
@@ -302,11 +311,33 @@ def _start_local_agent(settings: Settings, port: int) -> str:
     return f"ws://127.0.0.1:{port}/bridge/ws"
 
 
+def cmd_check(args, settings: Settings) -> None:
+    findings = check_setup(settings)
+    print(report(findings))
+    bad = problems(findings)
+    if bad:
+        print(f"\n{len(bad)} problem{'s' if len(bad) != 1 else ''} to fix before this can take calls.")
+        sys.exit(1)
+    print("\nReady to take calls. (This checked that everything is in place, not that each provider accepts your keys: make a test call for that.)")
+
+
+def _ready_or_exit(settings: Settings, areas: tuple[str, ...] = ALL_AREAS) -> None:
+    """Refuse to start something that can't hold a conversation. Better you find out now
+    than a caller does."""
+    findings = check_setup(settings, areas)
+    shown = report(findings, show_ok=False)
+    if shown:
+        print(shown, file=sys.stderr)
+    if problems(findings):
+        raise ConfigError("this setup can't take calls yet. Fix the problems above (`voiceagentme check` lists everything).")
+
+
 def cmd_serve(args, settings: Settings) -> None:
     import uvicorn
 
     from .channels.server import create_app
 
+    _ready_or_exit(settings)
     app = create_app(settings)
     uvicorn.run(
         app,

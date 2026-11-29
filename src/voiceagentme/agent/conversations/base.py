@@ -8,6 +8,7 @@ different manners. Each type is one object that answers those questions in one p
     call_context()      what it's told about this particular conversation
     greeting()          what it says first, if anything
     listening()         when speech counts as addressed to it (the voice layer acts on this)
+    trouble()           what to do when the agent can't hear, think, or speak
     keeps_transcript()  whether what was said is kept afterwards
 
 Everything else (the text chat, the voice pipeline, the channels) asks the conversation
@@ -56,6 +57,27 @@ class Listening:
     idle_seconds: float = 0.0
     # End the conversation after this long. 0 = no limit.
     max_minutes: float = 0.0
+
+
+@dataclass(frozen=True)
+class Trouble:
+    """What to do when the agent can't hear, think, or speak: a provider is down, say.
+
+    Plain data, like Listening. voice/health.py watches the conversation and acts on it.
+    The default suits a conversation where silence is fine and the client is the owner's
+    own: carry on, and tell the client what's wrong.
+    """
+
+    # No answer this long after the other side stops talking counts as a failure.
+    # 0 = staying silent can be the answer.
+    answer_seconds: float = 0.0
+    # Said after one failure, to get the conversation going again. Empty: say nothing.
+    retry_line: str = ""
+    # End the conversation after this many failures in a row. 0 = never.
+    give_up_after: int = 0
+    # Said before ending, if the voice still works and the channel has nowhere better to
+    # send the caller (a phone line goes to voicemail instead).
+    goodbye: str = ""
 
 
 class Conversation:
@@ -158,6 +180,9 @@ class Conversation:
 
     def listening(self, settings: Settings) -> Listening:
         return Listening()
+
+    def trouble(self, settings: Settings) -> Trouble:
+        return Trouble()
 
     def keeps_transcript(self, settings: Settings) -> bool:
         return True

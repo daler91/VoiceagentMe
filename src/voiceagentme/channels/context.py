@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from ..agent.callers import ContactBook
 from ..agent.live import LiveContext
 from ..agent.notify import Notifier
+from ..agent.tools.base import run_in_background
 from ..config import Settings
 from ..knowledge.store import KnowledgeProvider
 
@@ -12,13 +15,17 @@ from ..knowledge.store import KnowledgeProvider
 class AppContext:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.knowledge = KnowledgeProvider(settings)
         self.notifier = Notifier(settings)
+        self.knowledge = KnowledgeProvider(settings, on_problem=self.report)
         self._contacts_path = settings.path(settings.contacts_file)
         self._contacts_mtime: int | None = None
         self._contacts_loaded = False
         self._contacts = ContactBook()
         self.live = LiveContext(settings, contacts=self.contacts)
+
+    def report(self, problem: str) -> None:
+        """Tell the owner something is broken, without making a call wait on the notification."""
+        run_in_background(partial(self.notifier.problem, problem))
 
     def contacts(self) -> ContactBook:
         """The contact book, reloaded whenever contacts.yaml changes."""

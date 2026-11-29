@@ -8,9 +8,9 @@ caller ──▶ your cell (no answer) ──forward──▶ Twilio number
                                                   │ 8 kHz audio both ways
                                                   ▼
                                           VoiceagentMe pipeline
-                                                  │ agent hangs up or transfers
+                                                  │ agent hangs up, transfers, or can't go on
                                                   ▼
-                                     POST /twilio/after-stream → <Hangup/> or <Dial>
+                                     POST /twilio/after-stream → <Hangup/>, <Dial>, or voicemail
 ```
 
 ## 1. Get a number and expose the server
@@ -41,6 +41,10 @@ Console → Phone Numbers → your number → **Voice configuration**:
 - **A call comes in:** Webhook, `https://<your host>/twilio/voice`, HTTP POST.
 
 Call the number. You should hear your greeting.
+
+While you're on that page, set **Primary handler fails** to the voicemail fallback
+described in [reliability.md](reliability.md#if-the-server-itself-is-down). It takes two
+minutes and means callers get voicemail, not an error message, whenever the server is down.
 
 ## 3. Forward your own phone's unanswered calls
 
@@ -88,16 +92,35 @@ When one of them has something genuinely urgent, the agent offers to connect the
 line, and ends its stream. Twilio then asks `/twilio/after-stream` what to do, and gets a
 `<Dial>` to your number.
 
+If you don't pick up (no answer, busy, phone off), the caller is offered voicemail, the
+same way as when the agent can't take a call.
+
 Use a number that doesn't forward unanswered calls back to the agent. If it does, the
-forwarded call arrives from the Twilio number to itself and is rejected to prevent a loop,
-which ends the call. The agent is told to take a message before transferring for this reason.
+forwarded call arrives from the Twilio number to itself and is rejected to prevent a loop.
+The caller then gets voicemail too, but you'll have missed a call that could have rung
+through.
+
+## When the agent can't take the call
+
+Callers aren't left with silence. If a speech provider or Claude fails during a call, the
+agent asks the caller to repeat once, and if it's still failing, Twilio takes over with
+voicemail: it reads a short prompt in its own voice and records a message, which reaches
+you like any other message, with a link to the recording. The same happens when a call
+can't start at all, or when the server restarted in the middle of one. Wording, voice, and
+how you're told are covered in [reliability.md](reliability.md).
 
 ## Troubleshooting
 
+`voiceagentme check` lists what's set up and what's missing.
+
 - **403 on /twilio/voice**: the signature didn't match. `phone.public_base_url` must be the
-  exact scheme and host Twilio uses (the log line shows the URL it validated against).
+  exact scheme and host Twilio uses (the log line shows the URL it validated against). You
+  also get a notification the first time this happens.
 - **500 on /twilio/voice**: `TWILIO_AUTH_TOKEN` isn't set.
-- **The call connects but stays silent**: check the server log for STT/TTS key errors, and
-  that your host supports websockets.
+- **Callers get voicemail instead of the agent**: the agent couldn't hold the call. The
+  notification and the call record say why on their `Problem:` line (a rejected API key, a
+  provider that's down). If it says the server has no conversation for the call, the
+  `/twilio/stream` websocket isn't getting through: check that your host and any proxy in
+  front of it allow websockets.
 - **Robotic or slow replies**: try `llm.model: claude-sonnet-5-5` or `claude-haiku-5-5`, and
   keep `llm.effort: low`.

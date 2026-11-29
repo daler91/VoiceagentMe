@@ -14,7 +14,7 @@ from ..tools import (
     TRANSFER_CALL,
     VERIFY_CODE_WORD,
 )
-from .base import Conversation, Listening
+from .base import Conversation, Listening, Trouble
 
 if TYPE_CHECKING:
     from ..session import CallSession
@@ -112,3 +112,13 @@ class Call(Conversation):
     def listening(self, settings: Settings) -> Listening:
         # Silence on a call means something's wrong, and a call shouldn't run forever.
         return Listening(idle_seconds=settings.voice.idle_seconds, max_minutes=settings.voice.max_call_minutes)
+
+    def trouble(self, settings: Settings) -> Trouble:
+        # A caller is waiting on the line: ask them to repeat once, then stop wasting their time.
+        cfg = settings.trouble
+        return Trouble(
+            answer_seconds=cfg.answer_timeout_seconds,
+            retry_line=cfg.say_again.strip(),
+            give_up_after=2,
+            goodbye=cfg.goodbye.strip(),
+        )

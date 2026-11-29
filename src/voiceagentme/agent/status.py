@@ -4,7 +4,7 @@ Set it from the terminal, Discord, or anything that can make an HTTP request:
 
     voiceagentme status "Driving to Dallas, back tonight" --for 3h
     /status set text: In meetings all day  tier: public          (Discord)
-    POST /owner/status {"text": "...", "for": "2h"}              (with BRIDGE_TOKEN)
+    POST /owner/status {"text": "...", "for": "2h"}              (with OWNER_TOKEN)
 
 Each line has a tier, so strangers can hear "busy today" while family hears "at the
 hospital with Mom". A caller gets the most detailed line their tier allows. The file is

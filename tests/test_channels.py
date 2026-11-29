@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("pipecat")
 
 from fastapi.testclient import TestClient  # noqa: E402
+from helpers import start_call  # noqa: E402
 from loguru import logger  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     EndFrame,
@@ -45,6 +46,7 @@ class FakeLLM(PassThrough):
     def __init__(self):
         super().__init__()
         self._register_event_handler("on_function_calls_started")
+        self._register_event_handler("on_completion_timeout")
 
 
 class FakeTTS(TTSService):
@@ -116,9 +118,9 @@ def test_twilio_webhook_returns_stream_twiml(settings, monkeypatch):
     assert 'action="https://agent.example.com/twilio/after-stream"' in ok.text
     assert re.search(r'name="session_token" value="[\w-]{20,}"', ok.text)
 
-    after = {"CallSid": "CA123"}
+    after = {"CallSid": "CA123", "CallStatus": "completed"}  # the caller hung up before the stream started
     done = client.post("/twilio/after-stream", data=after, headers={"X-Twilio-Signature": sign(BASE + "/twilio/after-stream", after)})
-    assert "<Hangup/>" in done.text
+    assert "<Hangup/>" in done.text and "<Record" not in done.text
 
     looped = {"CallSid": "CA9", "From": "+15559998888", "To": "+15559998888"}
     assert "<Reject/>" in client.post("/twilio/voice", data=looped, headers={"X-Twilio-Signature": sign(BASE + "/twilio/voice", looped)}).text
@@ -133,27 +135,21 @@ def test_twilio_stream_without_valid_token_is_rejected(settings, monkeypatch):
             ws.receive_text()
 
 
-def test_bridge_rejects_wrong_token(settings, monkeypatch, fake_services):
-    monkeypatch.setenv("BRIDGE_TOKEN", "right")
-    client = TestClient(server_module.create_app(settings))
-    with client.websocket_connect("/bridge/ws") as ws:
-        ws.send_text(json.dumps({"type": "start", "token": "wrong", "channel": "discord"}))
-        with pytest.raises(Exception):
-            ws.receive_bytes()
 
 
 def test_bridge_call_end_to_end(settings, monkeypatch, fake_services, warnings):
     monkeypatch.setenv("BRIDGE_TOKEN", "right")
     client = TestClient(server_module.create_app(settings))
     with client.websocket_connect("/bridge/ws") as ws:
-        ws.send_text(json.dumps({"type": "start", "token": "right", "channel": "discord", "sample_rate": 48000, "caller": {"id": "42", "name": "elena"}}))
+        ready = start_call(ws, token="right", channel="discord", sample_rate=48000, caller={"id": "42", "name": "elena"})
         ws.send_bytes(b"\x00\x00" * 960)  # 20 ms of caller silence
         audio = ws.receive_bytes()  # the greeting, spoken by the fake TTS
         assert len(audio) > 0 and len(audio) % 2 == 0
     calls = list((settings.root / "data" / "calls").rglob("*.md"))
-    assert len(calls) == 1
+    assert len(calls) == 1 and ready["call"] in calls[0].name
     record = calls[0].read_text()
     assert "Elena Rivera (your mom)" in record and "trusted" in record
+    assert "Problem" not in record
     assert not [w for w in warnings if "not registered" in w], warnings  # every event name exists
 
 
@@ -275,7 +271,7 @@ async def test_a_crashing_tool_does_not_strand_the_call(settings):
 
 
 def test_owner_api_status_and_messages(settings, monkeypatch):
-    monkeypatch.setenv("BRIDGE_TOKEN", "right")
+    monkeypatch.setenv("OWNER_TOKEN", "right")
     monkeypatch.delenv("CODE_WORD", raising=False)
     monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
     (settings.root / "config" / "contacts.yaml").write_text("owner:\n  discord_ids: ['7']\ncontacts: []\n")

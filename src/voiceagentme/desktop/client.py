@@ -23,6 +23,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 
 from .audio import RATE
 
+PROTOCOL_VERSION = 1  # the bridge protocol this client speaks (see channels/bridge.py)
 HELP = "Type to speak. /auto off|on (answering on its own), /stop (stop talking), /quit"
 LABELS = {"chat": "chat", "you": "you, AI", "typed": "you, typed", "system": "--"}
 
@@ -47,6 +48,9 @@ class DesktopClient:
         self._read_line = read_line  # None: an interactive prompt (prompt_toolkit)
         self._out = out
         self._ws = None
+        # Whether the current connection has worked: the agent accepted it and nothing
+        # has ended it over a problem. Decides how soon to try again.
+        self._healthy = False
         self._quit: asyncio.Event | None = None
         self._frames: asyncio.Queue[bytes] | None = None
 
@@ -73,6 +77,7 @@ class DesktopClient:
     async def _connection_loop(self) -> None:
         delay = 1.0
         while not self._quit.is_set():
+            self._healthy = False
             try:
                 async with connect(self.url, max_size=None, open_timeout=10) as ws:
                     self._ws = ws
@@ -80,6 +85,7 @@ class DesktopClient:
                         json.dumps(
                             {
                                 "type": "start",
+                                "v": PROTOCOL_VERSION,
                                 "token": self.token,
                                 "channel": "desktop",
                                 "sample_rate": RATE,
@@ -88,13 +94,10 @@ class DesktopClient:
                             }
                         )
                     )
-                    delay = 1.0
-                    mode = "answering when someone says your name" if self.auto_answer else "auto-answer is off"
-                    self._show("system", f"Connected ({mode}). {HELP}")
                     await self._session(ws)
             except ConnectionClosed as e:
                 if e.rcvd is not None and e.rcvd.code == 1008:  # refused: retrying won't help
-                    self._show("system", f"The agent refused the connection: {e.rcvd.reason or 'check BRIDGE_TOKEN'}")
+                    self._show("system", f"The agent refused the connection: {e.rcvd.reason or 'check OWNER_TOKEN'}")
                     return
                 self._show("system", "Lost the connection to the agent.")
             except (OSError, InvalidHandshake, InvalidURI, TimeoutError) as e:
@@ -103,10 +106,13 @@ class DesktopClient:
                 self._ws = None
             if self._quit.is_set():
                 return
+            # A connection that worked gets a quick retry. One that didn't (refused to
+            # start, ended over a problem) will likely do the same again, so wait longer
+            # each time.
+            delay = 1.0 if self._healthy else min(delay * 2, 30.0)
             self._show("system", f"Reconnecting in {delay:.0f}s...")
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._quit.wait(), timeout=delay)
-            delay = min(delay * 2, 30.0)
 
     async def _session(self, ws) -> None:
         sender = asyncio.create_task(self._send_audio(ws))
@@ -136,10 +142,20 @@ class DesktopClient:
                 continue
             data = json.loads(message)
             kind = data.get("type")
-            if kind == "clear":
+            if kind == "ready":
+                self._healthy = True
+                mode = "answering when someone says your name" if self.auto_answer else "auto-answer is off"
+                self._show("system", f"Connected ({mode}). {HELP}")
+            elif kind == "clear":
                 self.audio.clear()
             elif kind == "transcript":
                 self._show(data.get("role", "chat"), data.get("text", ""))
+            elif kind == "error":
+                if data.get("fatal"):
+                    self._healthy = False
+                    self._show("system", f"Problem: {data.get('message', 'unknown')}")
+                else:
+                    self._show("system", f"Problem: {data.get('message', 'unknown')}. You can still type what to say.")
             elif kind == "end":
                 self._show("system", "The agent session ended.")
             if getattr(self.audio, "error", None):

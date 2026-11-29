@@ -72,6 +72,8 @@ class CallSession:
         self.messages: list[TakenMessage] = []
         self.transcript: list[tuple[str, str]] = []
         self.outcome = "caller hung up"
+        # Set when the agent couldn't carry on: see fail().
+        self.failure: str | None = None
         self.transfer_to: str | None = None
         self.code_word_failures = 0
         self.verified_by_code_word = False
@@ -147,6 +149,17 @@ class CallSession:
         return f"{RETRIEVED_TAG}\n{body}\n</retrieved_notes>"
 
     # --- wrap-up -----------------------------------------------------------------------
+
+    def fail(self, reason: str) -> None:
+        """Note that the agent couldn't carry on, and why, in words the owner can act on.
+
+        The channel decides what the caller gets instead (the phone line offers voicemail),
+        and the record and the owner's notification say what went wrong. Only the first
+        reason is kept: whatever follows is usually fallout from it.
+        """
+        if self.failure is None:
+            self.failure = reason
+            self.outcome = "cut short by a technical problem"
 
     def finish(self, transcript: list[tuple[str, str]]) -> None:
         """Close the conversation, keeping the transcript only if this kind of conversation does."""

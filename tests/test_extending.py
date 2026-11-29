@@ -7,7 +7,6 @@ to pass, a seam has closed up.
 """
 
 import asyncio
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import pytest
 
 pytest.importorskip("pipecat")
 
+from helpers import start_call  # noqa: E402
 from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame  # noqa: E402
 from test_channels import FakeLLM, FakeParams, FakeTTS, PassThrough  # noqa: E402
 from test_conversations import scripted_chat  # noqa: E402
@@ -219,7 +219,7 @@ def test_new_type_runs_a_whole_call_over_the_bridge(settings, monkeypatch):
 
     client = TestClient(server_module.create_app(settings))
     with client.websocket_connect("/bridge/ws") as ws:
-        ws.send_text(json.dumps({"type": "start", "token": "right", "channel": "voicemail", "sample_rate": 16000, "caller": {"id": "7", "name": "bob"}}))
+        start_call(ws, token="right", channel="voicemail", sample_rate=16000, caller={"id": "7", "name": "bob"})
         ws.send_bytes(b"\x00\x00" * 320)
         assert len(ws.receive_bytes()) > 0  # the voicemail greeting, spoken
 

@@ -6,7 +6,7 @@
 """
 
 from .callers import CallerIdentity, ContactBook, simulated_caller
-from .conversations import CALL, KINDS, VOICE_CHAT, Conversation, Listening
+from .conversations import CALL, KINDS, VOICE_CHAT, Conversation, Listening, Trouble
 from .notify import Notifier
 from .session import CallSession, transcript_from_messages
 from .tools import TakenMessage, Tool, ToolError, ToolOutcome
@@ -25,6 +25,7 @@ __all__ = [
     "Tool",
     "ToolError",
     "ToolOutcome",
+    "Trouble",
     "simulated_caller",
     "transcript_from_messages",
 ]

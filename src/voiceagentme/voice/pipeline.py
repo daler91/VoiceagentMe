@@ -19,6 +19,9 @@ The pipeline doesn't know what kind of conversation it's running, or any tool by
     its overheard log and quiet filter there).
   - Tools run through `session.run_tool`, the same call the text chat makes, and this
     module only acts on the outcome: pass the result back, say a line, end the conversation.
+  - What to do when a service fails is the conversation type's call too. health.py watches
+    for it, and `run_call` itself never raises: a conversation that can't go on ends with
+    the reason in `session.failure`, for the channel to act on.
 """
 
 from __future__ import annotations
@@ -49,8 +52,10 @@ from pipecat.workers.runner import WorkerRunner
 
 from ..agent.session import CallSession, transcript_from_messages
 from ..agent.tools import Tool, ToolOutcome
+from ..config import ConfigError
 from ..logs import PREWARMING
 from .groupchat import VoiceChatControls, last_utterance
+from .health import CallHealth
 from .services import make_llm, make_stt, make_tts
 from .turns import turn_taking
 
@@ -128,12 +133,54 @@ async def run_call(
     audio_in_sample_rate: int,
     audio_out_sample_rate: int,
     controls: VoiceChatControls | None = None,
+    hand_off_failures: bool = False,
 ) -> None:
     """Run one conversation over `transport` until it ends, then write it up.
 
+    Never raises. If the agent can't carry on (its setup is broken, a service it depends
+    on is down), the conversation ends and `session.failure` says why. The channel decides
+    what the caller gets instead.
+
     `controls` is for a client that belongs to the owner (the desktop app): switches it
     can flip while the conversation runs.
+
+    `hand_off_failures` is for a channel with somewhere better to send the caller when the
+    agent fails (the phone line's voicemail): the agent then ends without a goodbye of its own.
     """
+    try:
+        await _converse(
+            transport,
+            session,
+            audio_in_sample_rate=audio_in_sample_rate,
+            audio_out_sample_rate=audio_out_sample_rate,
+            controls=controls,
+            hand_off_failures=hand_off_failures,
+        )
+    except ConfigError as e:
+        logger.error(f"Call {session.id} couldn't start: {e}")
+        session.fail(f"The agent isn't set up to talk: {e}")
+    except Exception:
+        logger.exception(f"Call {session.id} crashed")
+        session.fail("The agent ran into an internal error (the server log has the details)")
+    finally:
+        if session.ended_at is None:
+            session.finish([])  # it never got as far as a conversation
+        if session.notifier and session.worth_recording:
+            try:
+                await asyncio.to_thread(session.notifier.call_finished, session)
+            except Exception as e:
+                logger.exception(f"Couldn't write the record for call {session.id}: {e}")
+
+
+async def _converse(
+    transport: BaseTransport,
+    session: CallSession,
+    *,
+    audio_in_sample_rate: int,
+    audio_out_sample_rate: int,
+    controls: VoiceChatControls | None,
+    hand_off_failures: bool,
+) -> None:
     settings = session.settings
     listening = session.kind.listening(settings)
     turns = turn_taking(listening, controls=controls, quiet_marker=session.kind.quiet_marker)
@@ -142,6 +189,9 @@ async def run_call(
     tts = make_tts(settings.voice.tts)
     llm = make_llm(settings, session.system_prompt)
     tools = tools_schema(session)
+    health = CallHealth(
+        session, session.kind.trouble(settings), hear=stt, think=llm, speak=tts, hand_off=hand_off_failures
+    )
 
     # --- pipeline ------------------------------------------------------------------------
 
@@ -168,7 +218,9 @@ async def run_call(
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
+        observers=[health],
     )
+    health.attach(worker)
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
@@ -186,6 +238,10 @@ async def run_call(
     async def on_client_disconnected(_transport, _client):
         await runner.cancel()
 
+    @llm.event_handler("on_completion_timeout")
+    async def on_completion_timeout(_service):
+        health.timed_out()
+
     idle_prompts = 0
 
     @user_aggregator.event_handler("on_user_turn_started")
@@ -196,6 +252,8 @@ async def run_call(
     @user_aggregator.event_handler("on_user_turn_idle")
     async def on_user_turn_idle(_aggregator):
         nonlocal idle_prompts
+        if session.failure:
+            return  # already on its way out
         idle_prompts += 1
         if idle_prompts == 1:
             await worker.queue_frames([TTSSpeakFrame("Hello? Are you still there?")])
@@ -214,6 +272,8 @@ async def run_call(
 
     async def time_limit():
         await asyncio.sleep(listening.max_minutes * 60)
+        if session.failure:
+            return
         session.outcome = "ended at the call time limit"
         await worker.queue_frames([TTSSpeakFrame("Hey, I've got to run. Talk to you later!"), EndWorkerFrame(reason="time_limit")])
 
@@ -221,15 +281,11 @@ async def run_call(
     try:
         await runner.run()
     finally:
+        health.close()
         if limiter:
             limiter.cancel()
         # The session keeps or drops the transcript as its conversation type says.
         session.finish(transcript_from_messages(_plain(context.get_messages())))
-        if session.notifier and session.worth_recording:
-            try:
-                await asyncio.to_thread(session.notifier.call_finished, session)
-            except Exception as e:
-                logger.exception(f"Couldn't write the record for call {session.id}: {e}")
 
 
 _background_tasks: set[asyncio.Task] = set()

@@ -130,6 +130,20 @@ class PolicyConfig(_Model):
     disclosure: Literal["on_request", "upfront"] = "on_request"
 
 
+class VoicemailConfig(_Model):
+    # When the agent can't take or finish a phone call, Twilio itself offers the caller
+    # voicemail. That works even while the speech providers or Claude are down.
+    enabled: bool = True
+    # Spoken by Twilio's voice, not yours. {owner} is your first name.
+    prompt: str = "Sorry, {owner} can't take your call right now. Please leave a message after the beep."
+    thanks: str = "Thanks. Your message has been saved. Goodbye."
+    # Twilio voice and language for those two lines, e.g. "Polly.Joanna-Neural" and "en-US".
+    # Empty: your Twilio account's defaults.
+    voice: str = ""
+    language: str = ""
+    max_seconds: int = 120
+
+
 class PhoneConfig(_Model):
     # Public HTTPS URL Twilio reaches this server on, e.g. "https://abc123.ngrok.app".
     # Used to build the media-stream URL and to validate Twilio's signatures.
@@ -138,6 +152,7 @@ class PhoneConfig(_Model):
     # Caller ID can be spoofed. Callers whose number isn't carrier-verified
     # (STIR/SHAKEN "A" attestation) are capped at this tier.
     unverified_caller_max_tier: TierField = Tier.CONTACTS
+    voicemail: VoicemailConfig = Field(default_factory=VoicemailConfig)
 
 
 class BridgeConfig(_Model):
@@ -231,6 +246,18 @@ class VoiceChatConfig(_Model):
         return list(seen.values())
 
 
+class TroubleConfig(_Model):
+    # What a call does when the agent can't hear, think, or speak: a provider is down, a
+    # key stopped working. See docs/reliability.md.
+    # No answer this many seconds after the caller stops talking counts as a failure.
+    answer_timeout_seconds: float = 10.0
+    # Said after one failure, to get the caller to repeat.
+    say_again: str = "Sorry, I missed that. Could you say it again?"
+    # A second failure in a row ends the call. Phone callers go to voicemail
+    # (phone.voicemail); on other channels the agent says this first.
+    goodbye: str = "Sorry, I'm having technical trouble right now. Please try me again in a bit."
+
+
 class CodeWordConfig(_Model):
     # The code word itself goes in .env as CODE_WORD. Without it, this feature is off.
     max_attempts: int = 2
@@ -251,6 +278,7 @@ class Settings(_Model):
     calendar: CalendarConfig = Field(default_factory=CalendarConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     code_word: CodeWordConfig = Field(default_factory=CodeWordConfig)
+    trouble: TroubleConfig = Field(default_factory=TroubleConfig)
     voice_chat: VoiceChatConfig = Field(default_factory=VoiceChatConfig)
     contacts_file: Path = Path("config/contacts.yaml")
 

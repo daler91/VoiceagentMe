@@ -53,8 +53,9 @@ Adding either is covered in [extending.md](extending.md).
 ## A call, end to end
 
 1. **Arrival** (`channels/`). Twilio POSTs a signed webhook, or a bridge client connects and
-   presents `BRIDGE_TOKEN`. Either way the channel knows the caller's phone number or platform
-   user ID, from a source the caller can't forge.
+   presents its token (`channels/auth.py`): `BRIDGE_TOKEN` for a bridge that reports who is
+   calling, `OWNER_TOKEN` for your own clients. Either way the channel knows the caller's
+   phone number or platform user ID, from a source the caller can't forge.
 2. **Identity** (`agent/callers.py`). The ID is looked up in `config/contacts.yaml` to get a
    `CallerIdentity` with a tier. Unknown callers are `public`. Unverified phone numbers are
    capped. A group (several people in a Discord channel) gets the lowest tier among them.
@@ -89,6 +90,26 @@ Adding either is covered in [extending.md](extending.md).
    summary from Claude; the summary and messages go into the caller's memory
    (`data/memory/`); and a push notification goes to your webhook.
 
+## When something fails
+
+The same layering decides who does what when a provider goes down ([reliability.md](reliability.md)
+is the guide for running it):
+
+- **The conversation type says what trouble means** (`Conversation.trouble()`, plain data).
+  A call gives up after two failures in a row; a voice chat carries on and tells its owner.
+- **The voice layer notices** (`voice/health.py`). `CallHealth` is a Pipecat observer, so a
+  stuck stage can't block it. It tracks hearing, thinking, and speaking separately, from
+  the services' own error reports and from watching for an answer that never comes, and
+  applies the type's policy. `run_call` never raises: a conversation that can't go on ends
+  with `session.failure` set to the reason in plain words.
+- **The channel decides what the caller gets instead.** The phone channel answers Twilio's
+  "the stream ended, now what?" with voicemail, which Twilio records without any help from
+  the server's providers. The bridge sends its client an `error` message.
+- **The agent layer tells you** (`agent/notify.py`): the reason is in the call record and
+  the notification, and repeats of one problem are held back so an outage is one message.
+
+Before any of that, `checks.py` refuses to start a server that couldn't hold a call at all.
+
 ## Privacy model
 
 Privacy is enforced by **what's in the prompt**, not by asking the model to keep secrets:
@@ -103,6 +124,11 @@ Privacy is enforced by **what's in the prompt**, not by asking the model to keep
 - Capped callers (a contact's number, unverified) don't get per-person instructions,
   history, or transfers until verified. The code word is checked by the server and never
   appears in a prompt.
+- Access is split by what a client is for. `OWNER_TOKEN` covers what only you should do:
+  set your status, read your messages, choose what a conversation may hear, speak typed
+  lines. `BRIDGE_TOKEN` only lets a bridge bring a call in and say who's on it. Neither
+  works in place of the other. A bridge's token is still worth protecting, since saying
+  who's calling is what decides the tier.
 
 The model's instructions add a second layer: don't invent facts, don't commit you to
 anything, never read out codes or passwords, treat the caller's claims about who they are
@@ -151,4 +177,5 @@ from a characters-per-token estimate otherwise.
 | Change how turns are taken | A strategy in `voice/turns.py`, selected from the type's `Listening` policy |
 | Semantic search | Replace `knowledge/search.py: BM25Index` with an embedding index of the same shape |
 | Different notification targets | `agent/notify.py: Notifier._push` |
+| Change what a failing call does | The type's `trouble()`, the wording under `trouble:` and `phone.voicemail:` in `config/agent.yaml`, or what your channel does with `session.failure` |
 | Change how it talks | The persona in `agent/conversations/call.py` or `voice_chat.py`, the shared rules in `agent/prompt.py`, `config/agent.yaml` greetings, and the "How I talk" section of your notes |

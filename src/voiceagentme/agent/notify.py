@@ -2,12 +2,19 @@
 
 Push notifications go to notify.webhook_url. Discord and Slack incoming-webhook URLs and
 ntfy.sh topic URLs are recognized; anything else gets a generic JSON body.
+
+It's also how you hear that something is broken: a call that was cut short by a technical
+problem says so in its record and its notification, and `problem()` reports trouble that
+has no call to attach to. Repeats of the same problem are held back for a while, so an
+outage is one notification, not one per caller.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -17,6 +24,8 @@ from ..config import Settings
 from .session import CallSession, TakenMessage
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# How long the same problem stays quiet after you've been told about it once.
+PROBLEM_QUIET_SECONDS = 15 * 60
 
 SUMMARY_PROMPT = """\
 Summarize this call for {owner} in one to three plain sentences: who called, what they \
@@ -27,6 +36,8 @@ as {owner}. Output only the summary."""
 class Notifier:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._told: dict[str, float] = {}  # problem -> when you were last told about it
+        self._told_lock = threading.Lock()
 
     def urgent_message(self, session: CallSession, message: TakenMessage) -> None:
         body = f"{message.message}"
@@ -48,6 +59,23 @@ class Notifier:
             self._push(_title(session), _push_body(session, summary, path))
         return path
 
+    def problem(self, what: str) -> bool:
+        """Tell the owner something is broken that isn't tied to one call. Returns whether
+        a notification went out (False: they were told about the same thing recently)."""
+        if not self._worth_telling(what):
+            return False
+        self._push("VoiceagentMe has a problem", what)
+        return True
+
+    def _worth_telling(self, problem: str) -> bool:
+        now = time.monotonic()
+        with self._told_lock:
+            last = self._told.get(problem)
+            if last is not None and now - last < PROBLEM_QUIET_SECONDS:
+                return False
+            self._told[problem] = now
+            return True
+
     # --- record ----------------------------------------------------------------------
 
     def _write_record(self, session: CallSession, summary: str | None) -> Path:
@@ -68,6 +96,8 @@ class Notifier:
             f"- Duration: {session.duration_seconds // 60}m {session.duration_seconds % 60}s",
             f"- Outcome: {session.outcome}",
         ]
+        if session.failure:
+            lines.append(f"- Problem: {session.failure}")
         if session.verified_by_code_word:
             lines.append("- Code word: verified")
         elif session.code_word_failures:
@@ -79,7 +109,8 @@ class Notifier:
             lines += ["## Messages", ""]
             for m in session.messages:
                 callback = f" (call back: {m.callback_number})" if m.callback_number else ""
-                lines.append(f"- **{m.urgency}** from {m.caller_name}: {m.message}{callback}")
+                link = f" {m.link}" if m.link else ""
+                lines.append(f"- **{m.urgency}** from {m.caller_name}: {m.message}{link}{callback}")
             lines.append("")
         lines += ["## Transcript", ""]
         caller_label = session.caller.first_name or "Caller"
@@ -129,10 +160,14 @@ class Notifier:
             return True  # someone tried the code word and got it wrong: always worth knowing
         rule = self.settings.notify.push_on
         if rule == "all":
-            return True
-        if rule == "messages":
-            return bool(session.messages)
-        return bool(session.messages) or session.caller.name is not None
+            wanted = True
+        elif rule == "messages":
+            wanted = bool(session.messages)
+        else:
+            wanted = bool(session.messages) or session.caller.name is not None
+        # A call that failed is worth knowing about whoever it was from, but one
+        # notification per problem is enough while it lasts.
+        return wanted or bool(session.failure and self._worth_telling(session.failure))
 
     def _push(self, title: str, body: str) -> None:
         url = self.settings.notify.webhook_url
@@ -163,13 +198,16 @@ def _title(session: CallSession) -> str:
 
 def _push_body(session: CallSession, summary: str | None, path: Path) -> str:
     parts = []
+    if session.failure:
+        parts.append(f"Problem: {session.failure}")
     if session.code_word_failures and not session.verified_by_code_word:
         parts.append(f"Warning: the caller got the code word wrong {session.code_word_failures} time(s).")
     if summary:
         parts.append(summary)
     for m in session.messages:
         callback = f" (call back {m.callback_number})" if m.callback_number else ""
-        parts.append(f"[{m.urgency}] {m.caller_name}: {m.message}{callback}")
+        link = f" {m.link}" if m.link else ""
+        parts.append(f"[{m.urgency}] {m.caller_name}: {m.message}{link}{callback}")
     if not parts:
         parts.append(f"{session.duration_seconds}s call, no message left.")
     parts.append(f"Record: {path.name}")

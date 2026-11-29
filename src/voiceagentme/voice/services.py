@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 import anthropic
+import httpx
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
@@ -18,6 +19,11 @@ from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from ..config import ConfigError, Settings, STTConfig, TTSConfig, env
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Someone is waiting on the line. A request that hangs has to give up soon enough for the
+# call to recover (see health.py); the SDK's defaults of ten minutes and two retries suit
+# batch work, not a conversation.
+REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+REQUEST_RETRIES = 1
 
 
 class PersonaLLMService(AnthropicLLMService):
@@ -44,7 +50,7 @@ def make_llm(settings: Settings, system_prompt: str) -> PersonaLLMService:
     return PersonaLLMService(
         # A zero-argument client resolves ANTHROPIC_API_KEY or an `ant auth login` profile.
         api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-        client=anthropic.AsyncAnthropic(),
+        client=anthropic.AsyncAnthropic(timeout=REQUEST_TIMEOUT, max_retries=REQUEST_RETRIES),
         refusal_fallback=llm.refusal_fallback,
         settings=AnthropicLLMService.Settings(
             model=llm.model,

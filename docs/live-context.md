@@ -28,11 +28,11 @@ the command in your server, and only you can use it: the agent checks the Discor
 against `owner.discord_ids` in `config/contacts.yaml`. See [discord.md](discord.md).
 
 **From anything else** (a phone shortcut, home automation), call the owner API with your
-`BRIDGE_TOKEN`:
+`OWNER_TOKEN`:
 
 ```bash
 curl -X POST https://your-host/owner/status \
-  -H "Authorization: Bearer $BRIDGE_TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H "Content-Type: application/json" \
   -d '{"text": "Driving, back by 7", "until": "7pm"}'
 ```
 
@@ -90,6 +90,9 @@ message about Sunday, I haven't gotten to it yet" instead of starting from scrat
   voiceagentme messages --done all
   ```
   Or `POST /owner/messages/done` with `{"ids": [...]}` or `{"all": true}`.
+- **Voicemail is a message too.** When a phone call falls back to voicemail (see
+  [reliability.md](reliability.md)), it's listed here with a link to the recording, and the
+  agent knows that person left one. The link is for you; the agent never sees it.
 - Unknown callers are remembered only if they leave a message, so spam doesn't pile up.
 - Test calls (the browser page, `voiceagentme chat --as ...`) aren't remembered.
   `voiceagentme chat --caller Elena --record` is, which is handy for trying it out.
