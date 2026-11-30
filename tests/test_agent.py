@@ -2,17 +2,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from helpers import use
 
 from voiceagentme.agent import (
     CallSession,
     ContactBook,
-    ToolError,
     simulated_caller,
     transcript_from_messages,
 )
+from voiceagentme.agent.after import Notifier
 from voiceagentme.agent.callers import ContactsFile, normalize_phone
-from voiceagentme.agent.notify import Notifier
-from voiceagentme.agent.prompt import build_system_prompt
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import KnowledgeBase, Tier
 
@@ -79,12 +78,14 @@ def test_identify_platform_and_groups():
 
 
 def test_system_prompt_is_stable_and_tier_filtered(settings, kb):
-    public = build_system_prompt(settings, kb.view(Tier.PUBLIC))
-    assert public == build_system_prompt(settings, kb.view(Tier.PUBLIC))  # cacheable
+    book = ContactBook(CONTACTS)
+    public = CallSession(settings, kb, simulated_caller(Tier.PUBLIC)).system_prompt
+    # Cacheable: a different public caller, on a different channel, gets the same bytes.
+    assert public == CallSession(settings, kb, book.identify_phone("+15557778888"), channel_can_transfer=True).system_prompt
     assert "You are Alex Rivera" in public
     assert "never claim to be human" in public
     assert "Fieldnote" not in public and "Biscuit" not in public
-    trusted = build_system_prompt(settings, kb.view(Tier.TRUSTED))
+    trusted = CallSession(settings, kb, simulated_caller(Tier.TRUSTED)).system_prompt
     assert "Biscuit" in trusted and "January 14" not in trusted
 
 
@@ -114,20 +115,28 @@ def test_upfront_disclosure_greeting(settings, kb):
 def test_tools_messages_and_transfer_rules(settings, kb):
     book = ContactBook(CONTACTS)
     mom = CallSession(settings, kb, book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A"), channel_can_transfer=True)
-    msg = mom.take_message({"message": "Call me about Sunday dinner", "urgency": "normal"})
+    saved = use(mom, "take_message", {"message": "Call me about Sunday dinner", "urgency": "normal"})
+    assert not saved.is_error and not saved.ends_conversation
+    [msg] = mom.messages
     assert msg.caller_name == "Elena Rivera" and msg.callback_number == "+15551112222"
-    with pytest.raises(ValueError):
-        mom.take_message({"message": "x", "urgency": "whenever"})
-    assert mom.transfer({"reason": "urgent", "message_to_caller": "Hang on"}) == "Hang on"
+    bad = use(mom, "take_message", {"message": "x", "urgency": "whenever"})
+    assert bad.is_error and "urgency" in bad.result and len(mom.messages) == 1  # told why; nothing saved
+    transfer = {"reason": "urgent", "message_to_caller": "Hang on"}
+    put_through = use(mom, "transfer_call", transfer)
+    assert put_through.say == "Hang on" and put_through.ends_conversation
     assert mom.transfer_to == "+15559990000"
 
     coworker = CallSession(settings, kb, book.identify_phone("+15553334444"), channel_can_transfer=True)
-    with pytest.raises(ToolError):
-        coworker.transfer({"reason": "urgent", "message_to_caller": "Hang on"})
+    refused = use(coworker, "transfer_call", transfer)  # not marked allow_transfer
+    assert refused.is_error and not refused.ends_conversation and coworker.transfer_to is None
     discord = CallSession(settings, kb, book.identify_platform("discord", "123"), channel_can_transfer=False)
     assert "transfer_call" in [t.name for t in discord.tools]  # same tool list, so the prompt prefix caches
-    with pytest.raises(ToolError):
-        discord.transfer({"reason": "urgent", "message_to_caller": "Hang on"})
+    assert use(discord, "transfer_call", transfer).is_error
+
+    goodbye = use(discord, "end_call", {"goodbye": "Alright, talk soon!"})
+    assert goodbye.say == "Alright, talk soon!" and goodbye.ends_conversation
+    assert discord.outcome == "ended by the agent"
+    assert use(discord, "no_such_tool").is_error
 
 
 def test_retrieval_mode_tools_and_notes(settings):
@@ -140,7 +149,8 @@ def test_retrieval_mode_tools_and_notes(settings):
     note = session.retrieval_note("what are you up to on saturday?")
     assert note and "Crux" in note
     assert session.retrieval_note("saturday climbing at crux") is None  # not repeated
-    assert "Crux" in session.lookup("climbing gym")
+    assert "Crux" in use(session, "lookup_about_me", {"query": "climbing gym"}).result
+    assert session.tool("lookup_about_me").filler  # voice says "one sec" while it runs
 
 
 def test_transcript_and_record(settings, kb, tmp_path):
@@ -154,9 +164,89 @@ def test_transcript_and_record(settings, kb, tmp_path):
     ]
     transcript = transcript_from_messages(messages)
     assert transcript == [("agent", session.greeting), ("caller", "hi it's Bob"), ("agent", "Hey Bob!")]
-    session.take_message({"message": "Call Bob back", "urgency": "low", "caller_name": "Bob"})
+    use(session, "take_message", {"message": "Call Bob back", "urgency": "low", "caller_name": "Bob"})
     session.finish(transcript)
     path = Notifier(settings).call_finished(session)
     text = path.read_text()
     assert "Call Bob back" in text and "hi it's Bob" in text
     assert path.is_relative_to(tmp_path / "data" / "calls")
+
+
+# --- hearing that something is broken ---------------------------------------------------------
+
+
+def capture_pushes(monkeypatch) -> list[tuple[str, str]]:
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(Notifier, "_push", lambda self, title, body: sent.append((title, body)))
+    return sent
+
+
+def test_a_problem_is_reported_once_until_it_has_been_quiet_a_while(settings, monkeypatch):
+    from voiceagentme.agent.after import notify
+
+    pushed = capture_pushes(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock[0])
+    notifier = Notifier(settings)
+
+    assert notifier.problem("Phone calls are being refused") is True
+    assert notifier.problem("Phone calls are being refused") is False  # an outage is one notification
+    assert notifier.problem("Your notes couldn't be reloaded") is True  # a different problem is news
+    clock[0] += notify.PROBLEM_QUIET_SECONDS + 1
+    assert notifier.problem("Phone calls are being refused") is True  # still broken later: say so again
+    assert [title for title, _ in pushed] == ["VoiceagentMe has a problem"] * 3
+
+
+def test_a_failed_call_reaches_you_whoever_it_was_from(settings, kb, monkeypatch):
+    settings.notify.push_on = "messages"  # the quietest setting: normally only calls that left a message
+    pushed = capture_pushes(monkeypatch)
+    notifier = Notifier(settings)
+    stranger = ContactBook(CONTACTS).identify_phone("+15557778888")
+
+    def call(problem=None):
+        session = CallSession(settings, kb, stranger)
+        if problem:
+            session.fail(problem)
+            session.fail("and then everything else fell over")  # only the first reason is kept
+        session.finish([])
+        return notifier.call_finished(session).read_text()
+
+    assert "Problem" not in call() and pushed == []
+    record = call("Claude isn't answering")
+    assert "- Outcome: cut short by a technical problem" in record and "- Problem: Claude isn't answering" in record
+    assert "everything else" not in record
+    assert len(pushed) == 1 and pushed[0][1].startswith("Problem: Claude isn't answering")
+    assert "- Problem: Claude isn't answering" in call("Claude isn't answering") and len(pushed) == 1  # recorded, not re-sent
+    call("Text-to-speech isn't working, so the agent can't speak")
+    assert len(pushed) == 2
+
+
+def test_a_message_can_carry_a_link_for_you_that_the_agent_never_sees(settings, kb, monkeypatch, capsys):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from voiceagentme.agent import CallLog, TakenMessage
+    from voiceagentme.agent.live import LiveContext
+    from voiceagentme.cli import cmd_messages
+
+    monkeypatch.delenv("CODE_WORD", raising=False)
+    monkeypatch.delenv("CALENDAR_ICS_URL", raising=False)
+    pushed = capture_pushes(monkeypatch)
+    book = ContactBook(CONTACTS)
+    live = LiveContext(settings, contacts=lambda: book)
+    mom = book.identify_phone("+15551112222", stir_verstat="TN-Validation-Passed-A")
+    session = CallSession(settings, kb, mom, live=live)
+    link = "https://recordings.example.com/RE123.mp3"
+    session.messages.append(TakenMessage("Elena Rivera", "Left a voicemail (42 seconds).", "+15551112222", "normal", datetime.now(UTC), link=link))
+    session.finish([])
+    record = Notifier(settings).call_finished(session).read_text()
+
+    assert f"Left a voicemail (42 seconds). {link} (call back: +15551112222)" in record
+    assert link in pushed[0][1]
+    [open_message] = CallLog(settings).open_messages()
+    assert open_message.link == link and open_message.text == "Left a voicemail (42 seconds)."
+    context = live.memory.context_for(mom.key, ZoneInfo("America/Chicago"), datetime.now(UTC))
+    assert "Left a voicemail (42 seconds)." in context and "http" not in context
+
+    cmd_messages(type("Args", (), {"done": None})(), settings)
+    assert f"Elena Rivera: Left a voicemail (42 seconds).  {link}  (call back: +15551112222)" in capsys.readouterr().out

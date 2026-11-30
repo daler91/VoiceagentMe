@@ -34,7 +34,11 @@ connect it to. It answers as you, using a context document you write about yours
   never claims to be human: if someone sincerely asks, it says it's an AI version of you.
 - **Handles calls.** Takes messages (urgent ones are pushed to you during the call),
   politely ends spam calls, and transfers genuinely urgent calls from people you allow.
-  Every call gets a Markdown record with a transcript and summary.
+  Every call is logged with a transcript and summary you can search, and written out as
+  a Markdown page.
+- **Doesn't leave callers hanging.** If a speech provider or Claude fails mid-call, it asks
+  the caller to repeat once, then hands phone callers to voicemail and tells you what
+  broke. See [docs/reliability.md](docs/reliability.md).
 - **Talks for you in voice chats.** On Windows, desktop mode joins Discord (or any voice app)
   as you: it listens through your headphones, answers when someone says your name, and
   speaks what you type, through a virtual microphone on your own account.
@@ -59,6 +63,7 @@ voiceagentme inspect              # how your notes split into tiers, token count
 voiceagentme ingest               # exact token counts + distilled profile per tier
 voiceagentme chat --as public     # what a stranger hears
 voiceagentme chat --as trusted    # what family hears
+voiceagentme chat --kind voice_chat   # how it behaves in a group voice chat (desktop mode)
 ```
 
 `chat` prints token usage after each reply, so you can see the prompt cache working
@@ -74,6 +79,7 @@ voiceagentme status "Driving to Dallas, back tonight" --for 3h   # what callers 
 voiceagentme status "In meetings all day" --tier public          # a vaguer line for strangers
 voiceagentme calendar                 # what each tier sees of your calendar (CALENDAR_ICS_URL)
 voiceagentme messages                 # messages callers left; --done <id> when handled
+voiceagentme calls --search plumber   # your past calls; --show <id> reads one, --delete <id> removes it
 ```
 
 - **Calendar:** paste your calendar's secret iCal link into `.env` as `CALENDAR_ICS_URL`.
@@ -90,11 +96,12 @@ Install the voice extras and add the speech keys:
 
 ```bash
 pip install -e '.[voice]'         # Pipecat, Silero VAD, Deepgram, Cartesia/ElevenLabs, FastAPI
-# .env: DEEPGRAM_API_KEY, CARTESIA_API_KEY (or ELEVENLABS_API_KEY), BRIDGE_TOKEN
-voiceagentme serve
+# .env: DEEPGRAM_API_KEY, CARTESIA_API_KEY (or ELEVENLABS_API_KEY), OWNER_TOKEN
+voiceagentme check                # what's set up, and what's still missing
+voiceagentme serve                # runs the same check, and won't start if calls couldn't work
 ```
 
-1. **Browser first.** Open `http://localhost:8000/web`, paste your `BRIDGE_TOKEN`, pick a
+1. **Browser first.** Open `http://localhost:8000/web`, paste your `OWNER_TOKEN`, pick a
    tier, and talk. Use headphones.
 2. **Phone.** Point a Twilio number at the server and, optionally, forward unanswered calls
    from your cell to it. See [docs/phone.md](docs/phone.md).
@@ -104,6 +111,12 @@ voiceagentme serve
 4. **A Discord "call me" channel.** A small Node bridge with its own bot account joins one
    voice channel whenever someone's in it. See [docs/discord.md](docs/discord.md).
 5. **Anything else.** See [docs/adding-a-channel.md](docs/adding-a-channel.md).
+
+Two access tokens go in `.env`, and they must differ. `OWNER_TOKEN` is you: the browser
+page, the desktop client, and the API that sets your status and reads your messages.
+`BRIDGE_TOKEN` is for services that bring other people's calls in, such as the Discord
+bridge, and can do nothing else. Phone calls use neither; Twilio's requests are verified by
+signature.
 
 To sound like you, clone your voice in Cartesia or ElevenLabs and put the voice ID in
 `config/agent.yaml` under `voice.tts.voice_id`.
@@ -156,20 +169,32 @@ config/contacts.yaml        your people (gitignored; start from contacts.example
 me/                         your context documents (gitignored except README + example)
 src/voiceagentme/
   knowledge/                load docs, split sections, tiers, chunk, BM25 search, distill, cache
-  agent/                    callers & tiers, persona prompt, tools, call session, records, text chat,
-                            live context: status, calendar, memory, code word
-  voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm
-  channels/                 FastAPI server: Twilio webhooks + media stream, audio bridge, /web page,
-                            owner API (/owner/status, /owner/messages)
-  cli.py                    voiceagentme ingest | inspect | chat | serve | desktop | status | messages | calendar
+  storage.py                the one database: status, calls, what was said, messages
+  claude.py                 what every request to Claude has in common
+  agent/                    callers & tiers, one conversation's session, text chat
+    conversations/          one module per kind of conversation (call, voice chat): prompt, tools, manners
+    tools/                  one module per thing the agent can do; chat and voice both run them from here
+    live/                   what's true right now: status, calendar, memory of past calls, code word
+    after/                  once a call is over: the call log, the summary, your notification
+  voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm, turn-taking
+  voice/health.py           notices a failing speech provider or Claude mid-call and acts on it
+  channels/                 FastAPI server: Twilio webhooks + media stream + voicemail fallback,
+                            audio bridge, /web page, owner API (/owner/status, /owner/messages),
+                            access tokens (auth.py)
+  checks.py                 is this setup able to take calls? (`voiceagentme check`, and before `serve`)
+  cli.py                    voiceagentme ingest | inspect | chat | check | serve | desktop | status | messages | calls | calendar
   desktop/                  Windows client: headphone loopback in, virtual cable out, typing
 bridges/discord/            Node sidecar: Discord voice channel ⇄ audio bridge
-docs/                       architecture, live context, phone, desktop, Discord, adding a channel
+docs/                       architecture, extending (tools, conversation types), live context, phone,
+                            desktop, Discord, adding a channel, reliability (what happens when things break)
 tests/                      offline tests (no API keys needed)
 ```
 
 The layers only depend downward: `channels → voice → agent → knowledge`. You can use
 `knowledge` and `agent` without any real-time dependencies (that's what `chat` does).
+
+Adding something the agent can do, or a new kind of conversation, is one new file each:
+see [docs/extending.md](docs/extending.md).
 More in [docs/architecture.md](docs/architecture.md).
 
 ## Good to know
@@ -186,4 +211,13 @@ More in [docs/architecture.md](docs/architecture.md).
   your callers live.
 - **Discord bots can't answer DM calls.** The Discord bridge's bot joins server voice
   channels only. Desktop mode has no such limit, because it's you with a microphone.
+- **Set up the fallback before real callers rely on it.** Turn on notifications
+  (`notify.webhook_url`) so you hear when a call fails, and give your Twilio number the
+  voicemail fallback for when the server is down. Both are in
+  [docs/reliability.md](docs/reliability.md).
+- **Your data is in `data/`.** One database file (`data/voiceagentme.db`) holds your
+  status, call history and messages; `data/calls/` has a Markdown copy of each call.
+  Copy the folder to back it up. To remove a call for good, use
+  `voiceagentme calls --delete <id>`: deleting only the Markdown page leaves the call in
+  the database.
 - **Tests run offline:** `pip install -e '.[voice,dev]' && pytest`.

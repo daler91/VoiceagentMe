@@ -11,9 +11,11 @@
 // and is played into the channel. {"type":"clear"} from the agent (the caller talked
 // over it) drops whatever hasn't played yet.
 //
-// It also registers a /status command in your server, so you can tell the agent what
-// you're up to ("/status set text: Driving to Dallas for: 3h"). Only you can use it:
-// the agent checks your Discord ID against owner.discord_ids in contacts.yaml.
+// With OWNER_TOKEN set, it also registers a /status command in your server, so you can
+// tell the agent what you're up to ("/status set text: Driving to Dallas for: 3h"). Only
+// you can use it: the agent checks your Discord ID against owner.discord_ids in
+// contacts.yaml. Calls themselves only need BRIDGE_TOKEN, so a machine that just carries
+// calls doesn't have to hold the token that can change your status.
 
 import { dirname, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -47,8 +49,12 @@ const config = {
   guildId: required("DISCORD_GUILD_ID"),
   channelId: required("DISCORD_VOICE_CHANNEL_ID"),
   bridgeToken: required("BRIDGE_TOKEN"),
+  ownerToken: (process.env.OWNER_TOKEN || "").trim(), // optional: turns on /status
   agentUrl: process.env.AGENT_BRIDGE_URL || "ws://localhost:8000/bridge/ws",
 };
+
+// The audio bridge protocol this speaks (see src/voiceagentme/channels/bridge.py).
+const PROTOCOL_VERSION = 1;
 
 function required(name) {
   const value = (process.env[name] || "").trim();
@@ -104,7 +110,7 @@ class AgentCall {
 
     this.ws = new WebSocket(config.agentUrl);
     this.ws.on("open", () => {
-      const start = { type: "start", token: config.bridgeToken, channel: "discord", sample_rate: RATE };
+      const start = { type: "start", v: PROTOCOL_VERSION, token: config.bridgeToken, channel: "discord", sample_rate: RATE };
       if (this.participants.length === 1) start.caller = this.participants[0];
       else start.participants = this.participants;
       this.ws.send(JSON.stringify(start));
@@ -117,11 +123,14 @@ class AgentCall {
         return;
       }
       const msg = JSON.parse(data.toString());
+      if (msg.type === "ready") log(`The agent picked up (call ${msg.call})`);
       if (msg.type === "clear") this.resetPlayback();
+      if (msg.type === "error") log(`The agent has a problem${msg.fatal ? " and is ending the call" : ""}: ${msg.message}`);
       if (msg.type === "end") log("The agent ended the call");
     });
     this.ws.on("close", (code, reason) => {
-      log(`Agent connection closed (${code}${reason.length ? `: ${reason}` : ""})`);
+      if (code === 1008) log(`The agent refused the connection: ${reason.length ? reason : "check BRIDGE_TOKEN"}`);
+      else log(`Agent connection closed (${code}${reason.length ? `: ${reason}` : ""})`);
       // Give the last words a moment to play, then leave until the channel changes.
       setTimeout(() => this.stop("agent hung up", { leave: true }), 1500);
     });
@@ -246,10 +255,11 @@ const agentHttp = (() => {
 })();
 
 async function ownerApi(method, path, discordUserId, body) {
+  if (!config.ownerToken) throw new Error("/status is off. Give this bridge OWNER_TOKEN to turn it on.");
   const response = await fetch(agentHttp + path, {
     method,
     headers: {
-      Authorization: `Bearer ${config.bridgeToken}`,
+      Authorization: `Bearer ${config.ownerToken}`,
       "Content-Type": "application/json",
       "X-Discord-User-Id": discordUserId,
     },
@@ -297,7 +307,10 @@ client.once(Events.ClientReady, async () => {
   const guild = await client.guilds.fetch(config.guildId);
   await guild.channels.fetch(config.channelId);
   try {
-    await guild.commands.set([statusCommand.toJSON()]);
+    // Without the owner token the command couldn't do anything, so it isn't offered
+    // (and an earlier registration is removed).
+    await guild.commands.set(config.ownerToken ? [statusCommand.toJSON()] : []);
+    if (!config.ownerToken) log("OWNER_TOKEN isn't set, so the /status command is off. Calls work without it.");
   } catch (err) {
     log(`Couldn't register /status (${err.message}). Re-invite the bot with the applications.commands scope.`);
   }

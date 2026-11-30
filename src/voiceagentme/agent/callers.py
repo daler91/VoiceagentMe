@@ -85,6 +85,8 @@ class CallerIdentity:
     key: str | None = None
     # The tier this person would get if verified (set for contacts and the owner).
     contact_tier: Tier | None = None
+    # The owner trying the agent out as a made-up caller, not a real conversation.
+    is_test: bool = False
 
     @property
     def first_name(self) -> str | None:
@@ -256,6 +258,7 @@ def simulated_caller(tier: Tier, *, channel: str = "text", name: str | None = No
         display=f"{who} (a test call from the real you, simulating a {tier.value}-tier caller)",
         name=name,
         verified=True,
+        is_test=True,
     )
 
 

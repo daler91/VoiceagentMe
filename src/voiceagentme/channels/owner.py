@@ -1,8 +1,8 @@
 """Owner API: set your status and clear messages from anything that can make HTTP requests.
 
-Every request needs `Authorization: Bearer <BRIDGE_TOKEN>`. The Discord bridge also sends
-`X-Discord-User-Id`, and then the request only succeeds if that user is you
-(owner.discord_ids in contacts.yaml), so other people in your server can't use /status.
+Every request needs `Authorization: Bearer <OWNER_TOKEN>`. The Discord bridge's /status
+command also sends `X-Discord-User-Id`, and then the request only succeeds if that user is
+you (owner.discord_ids in contacts.yaml), so other people in your server can't use it.
 
     GET    /owner/status                  current status lines, by tier
     POST   /owner/status                  {"text": "...", "tier": "contacts", "for": "2h" | "until": "6pm"}
@@ -15,8 +15,6 @@ Handy for a phone shortcut ("Hey Siri, I'm driving") or a home-automation hook.
 
 from __future__ import annotations
 
-import hmac
-import os
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -24,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..agent.timefmt import parse_duration, parse_until
 from ..knowledge.tiers import CALLER_TIERS, Tier
+from .auth import Role, refusal
 from .context import AppContext
 
 
@@ -61,12 +60,9 @@ class OwnerAPI:
         authorization: str = Header(default=""),
         x_discord_user_id: str | None = Header(default=None),
     ) -> None:
-        expected = os.environ.get("BRIDGE_TOKEN", "")
-        if not expected:
-            raise HTTPException(status_code=503, detail="BRIDGE_TOKEN isn't set on the server")
-        token = authorization.removeprefix("Bearer ").strip()
-        if not hmac.compare_digest(token.encode(), expected.encode()):
-            raise HTTPException(status_code=401, detail="Wrong or missing token")
+        if refused := refusal(Role.OWNER, authorization.removeprefix("Bearer ")):
+            reason = refused.reason[:1].upper() + refused.reason[1:]
+            raise HTTPException(status_code=401 if refused.configured else 503, detail=reason)
         if x_discord_user_id is not None:
             owner_ids = {str(i) for i in self.ctx.contacts().data.owner.discord_ids}
             if x_discord_user_id not in owner_ids:
@@ -117,9 +113,6 @@ class OwnerAPI:
     # --- messages ----------------------------------------------------------------------
 
     def list_messages(self) -> dict:
-        memory = self.ctx.live.memory
-        if memory is None:
-            return {"messages": []}
         return {
             "messages": [
                 {
@@ -128,16 +121,14 @@ class OwnerAPI:
                     "text": m.text,
                     "urgency": m.urgency,
                     "callback": m.callback,
+                    "link": m.link,
                     "at": m.at.isoformat(),
                 }
-                for m in memory.open_messages()
+                for m in self.ctx.calls.open_messages()
             ]
         }
 
     def mark_done(self, body: DoneRequest) -> dict:
-        memory = self.ctx.live.memory
-        if memory is None:
-            raise HTTPException(status_code=400, detail="Memory is turned off (memory.enabled)")
         if not body.all and not body.ids:
             raise HTTPException(status_code=400, detail='Send {"ids": [...]} or {"all": true}')
-        return {"ok": True, "marked": memory.mark_done(None if body.all else body.ids)}
+        return {"ok": True, "marked": self.ctx.calls.mark_done(None if body.all else body.ids)}

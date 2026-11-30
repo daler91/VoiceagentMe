@@ -1,19 +1,27 @@
-"""One live call: audio in -> VAD -> speech-to-text -> Claude -> text-to-speech -> audio out.
+"""One live conversation: audio in -> VAD -> speech-to-text -> Claude -> text-to-speech -> audio out.
 
 Every channel (Twilio, the audio bridge) builds a Pipecat transport for its connection
 and hands it to `run_call`. Everything after that is the same for all channels.
 
-    transport.input()      caller audio from the phone line / bridge
+    transport.input()      audio from the phone line / bridge
     stt                    Deepgram streaming transcription
-    user aggregator        Silero VAD decides when the caller's turn is over
+    user aggregator        Silero VAD decides when the other side's turn is over
     RetrievalInjector      (retrieval mode) adds matching excerpts of your notes
     llm                    Claude, with the cached persona prompt and tools
     tts                    your voice (Cartesia / ElevenLabs)
-    transport.output()     audio back to the caller; handles barge-in
+    transport.output()     audio back out; handles barge-in
     assistant aggregator   records what was actually said into the context
 
-Group voice chats (desktop mode) add a few stages from groupchat.py: the agent only wakes
-on your name, keeps an overheard log for context, and can choose to stay [quiet].
+The pipeline doesn't know what kind of conversation it's running, or any tool by name:
+
+  - The session's conversation type says how to listen (agent/conversations/), and
+    turns.py turns that into the turn settings and any extra stages (a group chat adds
+    its overheard log and quiet filter there).
+  - Tools run through `session.run_tool`, the same call the text chat makes, and this
+    module only acts on the outcome: pass the result back, say a line, end the conversation.
+  - What to do when a service fails is the conversation type's call too. health.py watches
+    for it, and `run_call` itself never raises: a conversation that can't go on ends with
+    the reason in `session.failure`, for the channel to act on.
 """
 
 from __future__ import annotations
@@ -24,7 +32,6 @@ import random
 from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     EndWorkerFrame,
     Frame,
@@ -37,30 +44,20 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import (
-    WakePhraseUserTurnStartStrategy,
-)
-from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from ..agent.notify import Notifier
-from ..agent.session import CallSession, ToolError, transcript_from_messages
-from ..config import Settings
+from ..agent.session import CallSession, transcript_from_messages
+from ..agent.tools import Tool, ToolOutcome
+from ..config import ConfigError
 from ..logs import PREWARMING
-from .groupchat import (
-    ChatGate,
-    Overheard,
-    OverheardLog,
-    QuietFilter,
-    VoiceChatOptions,
-    last_utterance,
-)
+from .groupchat import VoiceChatControls, last_utterance
+from .health import CallHealth
 from .services import make_llm, make_stt, make_tts
+from .turns import turn_taking
 
 
 class RetrievalInjector(FrameProcessor):
@@ -83,139 +80,135 @@ class RetrievalInjector(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-class CallTools:
-    """Tool handlers for one call. Each acts through the session, then speaks or hangs up.
+def tools_schema(session: CallSession) -> ToolsSchema:
+    """The session's tools in Pipecat's form, each wired to the one shared handler."""
+    return ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name=tool.name,
+                description=tool.description,
+                properties=tool.properties,
+                required=list(tool.required),
+                handler=tool_handler(session, tool),
+            )
+            for tool in session.tools
+        ]
+    )
 
-    A bad argument goes back to the model as an error result, so it can correct itself.
-    """
 
-    def __init__(self, session: CallSession, notifier: Notifier):
-        self.session = session
-        self.notifier = notifier
+def tool_handler(session: CallSession, tool: Tool):
+    """What Pipecat calls when the model uses `tool`. The same for every tool: run it
+    through the session, then act on the outcome."""
 
-    def handlers(self) -> dict:
-        return {
-            "lookup_about_me": self.lookup_about_me,
-            "take_message": self.take_message,
-            "end_call": self.end_call,
-            "transfer_call": self.transfer_call,
-            "check_calendar": self.check_calendar,
-            "verify_code_word": self.verify_code_word,
-        }
+    async def handle(params: FunctionCallParams) -> None:
+        outcome = await session.run_tool(tool.name, dict(params.arguments))
+        await apply_outcome(params, outcome, reason=tool.name)
 
-    async def lookup_about_me(self, params: FunctionCallParams):
-        try:
-            query = self.session.tool("lookup_about_me").validate(dict(params.arguments))["query"]
-            await params.result_callback(self.session.lookup(query))
-        except (ValueError, ToolError) as e:
-            await params.result_callback({"error": str(e)})
+    return handle
 
-    async def take_message(self, params: FunctionCallParams):
-        try:
-            message = self.session.take_message(dict(params.arguments))
-        except (ValueError, ToolError) as e:
-            await params.result_callback({"error": str(e)})
-            return
-        if message.urgency == "urgent":
-            _spawn(asyncio.to_thread(self.notifier.urgent_message, self.session, message))
-        await params.result_callback({"saved": True, "next": "Briefly confirm to the caller that you've got it."})
 
-    async def end_call(self, params: FunctionCallParams):
-        try:
-            goodbye = self.session.end(dict(params.arguments))
-        except (ValueError, ToolError) as e:
-            await params.result_callback({"error": str(e)})
-            return
-        await params.result_callback({"ok": True}, properties=FunctionCallResultProperties(run_llm=False))
-        await _say_then_end(params, goodbye, reason="end_call")
-
-    async def transfer_call(self, params: FunctionCallParams):
-        try:
-            line = self.session.transfer(dict(params.arguments))
-        except (ValueError, ToolError) as e:
-            await params.result_callback({"error": str(e)})
-            return
-        await params.result_callback(
-            {"ok": True, "status": "transferring"}, properties=FunctionCallResultProperties(run_llm=False)
-        )
-        # The channel reads session.transfer_to once the stream closes and connects the call.
-        await _say_then_end(params, line, reason="transfer")
-
-    async def check_calendar(self, params: FunctionCallParams):
-        await self._answer(params, self.session.check_calendar)
-
-    async def verify_code_word(self, params: FunctionCallParams):
-        await self._answer(params, self.session.verify_code_word)
-
-    async def _answer(self, params: FunctionCallParams, action) -> None:
-        try:
-            await params.result_callback(action(dict(params.arguments)))
-        except (ValueError, ToolError) as e:
-            await params.result_callback({"error": str(e)})
+async def apply_outcome(params: FunctionCallParams, outcome: ToolOutcome, *, reason: str) -> None:
+    """Carry out a tool's outcome on a live conversation."""
+    if outcome.is_error:
+        # The model reads the reason and recovers (asks again, offers a message instead).
+        await params.result_callback({"error": outcome.result})
+        return
+    if outcome.ends_conversation:
+        # Nothing more for the model to say. Frames go downstream in order: the last line
+        # is spoken, then the worker ends once everything ahead of it has played out.
+        await params.result_callback(outcome.result, properties=FunctionCallResultProperties(run_llm=False))
+        if outcome.say:
+            await params.llm.push_frame(TTSSpeakFrame(outcome.say))
+        await params.llm.push_frame(EndWorkerFrame(reason=reason))
+        return
+    if outcome.say:
+        await params.llm.push_frame(TTSSpeakFrame(outcome.say))
+    await params.result_callback(outcome.result)
 
 
 async def run_call(
     transport: BaseTransport,
     session: CallSession,
-    settings: Settings,
-    notifier: Notifier,
     *,
     audio_in_sample_rate: int,
     audio_out_sample_rate: int,
-    voice_chat: VoiceChatOptions | None = None,
+    controls: VoiceChatControls | None = None,
+    hand_off_failures: bool = False,
 ) -> None:
-    if voice_chat:
-        stt = make_stt(settings.voice.stt, keyterms=voice_chat.names, label_speakers=settings.voice_chat.label_speakers)
-    else:
-        stt = make_stt(settings.voice.stt)
+    """Run one conversation over `transport` until it ends, then write it up.
+
+    Never raises. If the agent can't carry on (its setup is broken, a service it depends
+    on is down), the conversation ends and `session.failure` says why. The channel decides
+    what the caller gets instead.
+
+    `controls` is for a client that belongs to the owner (the desktop app): switches it
+    can flip while the conversation runs.
+
+    `hand_off_failures` is for a channel with somewhere better to send the caller when the
+    agent fails (the phone line's voicemail): the agent then ends without a goodbye of its own.
+    """
+    try:
+        await _converse(
+            transport,
+            session,
+            audio_in_sample_rate=audio_in_sample_rate,
+            audio_out_sample_rate=audio_out_sample_rate,
+            controls=controls,
+            hand_off_failures=hand_off_failures,
+        )
+    except ConfigError as e:
+        logger.error(f"Call {session.id} couldn't start: {e}")
+        session.fail(f"The agent isn't set up to talk: {e}")
+    except Exception:
+        logger.exception(f"Call {session.id} crashed")
+        session.fail("The agent ran into an internal error (the server log has the details)")
+    finally:
+        if session.ended_at is None:
+            session.finish([])  # it never got as far as a conversation
+        if session.notifier and session.worth_recording:
+            try:
+                await asyncio.to_thread(session.notifier.call_finished, session)
+            except Exception as e:
+                logger.exception(f"Couldn't write the record for call {session.id}: {e}")
+
+
+async def _converse(
+    transport: BaseTransport,
+    session: CallSession,
+    *,
+    audio_in_sample_rate: int,
+    audio_out_sample_rate: int,
+    controls: VoiceChatControls | None,
+    hand_off_failures: bool,
+) -> None:
+    settings = session.settings
+    listening = session.kind.listening(settings)
+    turns = turn_taking(listening, controls=controls, quiet_marker=session.kind.quiet_marker)
+
+    stt = make_stt(settings.voice.stt, **turns.stt_options())
     tts = make_tts(settings.voice.tts)
     llm = make_llm(settings, session.system_prompt)
-
-    handlers = CallTools(session, notifier).handlers()
-    tools = ToolsSchema(
-        standard_tools=[
-            FunctionSchema(
-                name=spec.name,
-                description=spec.description,
-                properties=spec.properties,
-                required=list(spec.required),
-                handler=handlers[spec.name],
-            )
-            for spec in session.tools
-        ]
+    tools = tools_schema(session)
+    health = CallHealth(
+        session, session.kind.trouble(settings), hear=stt, think=llm, speak=tts, hand_off=hand_off_failures
     )
 
     # --- pipeline ------------------------------------------------------------------------
 
     # The call context is the first message; the greeting is appended when it's spoken.
     context = LLMContext(messages=[{"role": "user", "content": session.call_context}], tools=tools)
-    if voice_chat:
-        # Only your name starts a turn (then follow-ups, for a while), and there's no
-        # "are you still there?": silence in a group chat is normal.
-        user_params = LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(),
-            user_idle_timeout=0,
-            user_turn_strategies=UserTurnStrategies(
-                start=[WakePhraseUserTurnStartStrategy(phrases=voice_chat.names, timeout=voice_chat.follow_up_seconds)]
-            ),
-        )
-    else:
-        user_params = LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=settings.voice.idle_seconds)
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=turns.user_params())
 
-    overheard = Overheard()
-    processors: list[FrameProcessor] = [transport.input(), stt]
-    if voice_chat:
-        processors.append(OverheardLog(overheard))
-    processors.append(user_aggregator)
-    if voice_chat:
-        processors.append(ChatGate(overheard, voice_chat.controls, max_messages=voice_chat.max_messages))
+    processors: list[FrameProcessor] = [
+        transport.input(),
+        stt,
+        *turns.before_aggregator(),
+        user_aggregator,
+        *turns.before_llm(),
+    ]
     if session.mode == "retrieval" and settings.knowledge.auto_retrieve:
         processors.append(RetrievalInjector(session))
-    processors.append(llm)
-    if voice_chat:
-        processors.append(QuietFilter())
-    processors += [tts, transport.output(), assistant_aggregator]
+    processors += [llm, *turns.after_llm(), tts, transport.output(), assistant_aggregator]
 
     worker = PipelineWorker(
         Pipeline(processors),
@@ -225,7 +218,9 @@ async def run_call(
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
+        observers=[health],
     )
+    health.attach(worker)
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
@@ -243,6 +238,10 @@ async def run_call(
     async def on_client_disconnected(_transport, _client):
         await runner.cancel()
 
+    @llm.event_handler("on_completion_timeout")
+    async def on_completion_timeout(_service):
+        health.timed_out()
+
     idle_prompts = 0
 
     @user_aggregator.event_handler("on_user_turn_started")
@@ -253,6 +252,8 @@ async def run_call(
     @user_aggregator.event_handler("on_user_turn_idle")
     async def on_user_turn_idle(_aggregator):
         nonlocal idle_prompts
+        if session.failure:
+            return  # already on its way out
         idle_prompts += 1
         if idle_prompts == 1:
             await worker.queue_frames([TTSSpeakFrame("Hello? Are you still there?")])
@@ -264,30 +265,27 @@ async def run_call(
 
     @llm.event_handler("on_function_calls_started")
     async def on_function_calls_started(service, function_calls):
-        # Fill the pause while a lookup runs and the model writes its answer.
-        if fillers and any(fc.function_name == "lookup_about_me" for fc in function_calls):
+        # Fill the pause while a slow tool runs and the model writes its answer.
+        names = [fc.function_name for fc in function_calls]
+        if fillers and any(session.has_tool(name) and session.tool(name).filler for name in names):
             await service.push_frame(TTSSpeakFrame(random.choice(fillers), append_to_context=False))
 
     async def time_limit():
-        await asyncio.sleep(settings.voice.max_call_minutes * 60)
+        await asyncio.sleep(listening.max_minutes * 60)
+        if session.failure:
+            return
         session.outcome = "ended at the call time limit"
         await worker.queue_frames([TTSSpeakFrame("Hey, I've got to run. Talk to you later!"), EndWorkerFrame(reason="time_limit")])
 
-    # A call has a time limit; a voice chat you're sitting in doesn't.
-    limiter = None if voice_chat else asyncio.create_task(time_limit())
+    limiter = asyncio.create_task(time_limit()) if listening.max_minutes else None
     try:
         await runner.run()
     finally:
+        health.close()
         if limiter:
             limiter.cancel()
+        # The session keeps or drops the transcript as its conversation type says.
         session.finish(transcript_from_messages(_plain(context.get_messages())))
-        if voice_chat and not settings.voice_chat.save_transcripts:
-            session.transcript = []  # your friends' conversation isn't kept...
-        if not (voice_chat and not session.transcript and not session.messages):  # ...unless a message was taken
-            try:
-                await asyncio.to_thread(notifier.call_finished, session)
-            except Exception as e:
-                logger.exception(f"Couldn't write the record for call {session.id}: {e}")
 
 
 _background_tasks: set[asyncio.Task] = set()
@@ -298,13 +296,6 @@ def _spawn(coro) -> None:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
-
-
-async def _say_then_end(params: FunctionCallParams, line: str, *, reason: str) -> None:
-    # Frames pushed downstream in order: the line is spoken, then the worker ends
-    # gracefully once everything ahead of the EndWorkerFrame has played out.
-    await params.llm.push_frame(TTSSpeakFrame(line))
-    await params.llm.push_frame(EndWorkerFrame(reason=reason))
 
 
 async def _prewarm(llm, session: CallSession, tools: ToolsSchema) -> None:

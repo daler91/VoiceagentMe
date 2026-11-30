@@ -63,6 +63,16 @@ what you type ──▶ agent ──▶ spoken in your voice
 5. **Sound like you (optional).** Clone your voice in Cartesia or ElevenLabs and put the voice
    ID under `voice.tts.voice_id`.
 
+## Try the persona first, without any audio
+
+```powershell
+voiceagentme chat --kind voice_chat --as contacts
+```
+
+Type what people in the chat would say ("person 1: Alex, you in for Saturday?") and see how
+it answers, and when it decides to stay quiet. It uses the same prompt and tools as the real
+thing, so this is the quickest way to tune how it behaves before setting up audio.
+
 ## Running it
 
 ```powershell
@@ -105,12 +115,18 @@ people you don't know, and `trusted` only in a chat with just family or close fr
 - **Honesty:** it never claims to be human. If someone sincerely asks, it says it's your AI
   voice and that you're listening but can't talk. It helps to tell friends upfront;
   `voice_chat.announce` can say it once when it starts.
+- **When something breaks:** you see it. If Claude or speech-to-text stops working, a
+  `Problem:` line says so and the chat carries on; your friends hear nothing odd, and what
+  you type is still spoken. If the voice itself stops, the session ends and the client
+  reconnects, waiting longer between tries. See [reliability.md](reliability.md).
 - **Running the agent elsewhere:** start `voiceagentme serve` on a server, then on the PC
-  run `voiceagentme desktop --server wss://your-host/bridge/ws` with the same `BRIDGE_TOKEN`
+  run `voiceagentme desktop --server wss://your-host/bridge/ws` with the same `OWNER_TOKEN`
   in `.env`. Only the audio client then runs on Windows.
 
 ## Troubleshooting
 
+- **It won't start and lists a `PROBLEM`:** a key or setting it needs is missing (the speech
+  keys, a voice ID). It checks before joining so you don't find out mid-chat.
 - **"No playback device matches 'CABLE Input'":** VB-Cable isn't installed, or Windows hasn't
   restarted since. `voiceagentme desktop --list-devices` shows what it can see.
 - **Friends can't hear it:** Discord's input device must be "CABLE Output". Use Discord's mic

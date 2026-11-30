@@ -32,10 +32,10 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
-from .timefmt import clock, day_name, upper_first, zone
+from ..timefmt import clock, day_name, upper_first, zone
 
 if TYPE_CHECKING:
-    from ..config import Settings
+    from ...config import Settings
 
 MAX_ICS_BYTES = 20 * 1024 * 1024
 

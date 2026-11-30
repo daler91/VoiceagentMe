@@ -52,8 +52,8 @@
 <main>
   <h1>Test call</h1>
   <p class="muted">Talk to your agent through this microphone. Wear headphones so it doesn't hear itself.</p>
-  <label>Bridge token
-    <input id="token" type="password" autocomplete="off" placeholder="BRIDGE_TOKEN from your .env">
+  <label>Owner token
+    <input id="token" type="password" autocomplete="off" placeholder="OWNER_TOKEN from your .env">
   </label>
   <label>Call as
     <select id="tier">
@@ -136,7 +136,7 @@ function setButton(inCall) {
 
 async function startCall() {
   const token = $("token").value.trim();
-  if (!token) { setStatus("Enter the bridge token from your .env first."); return; }
+  if (!token) { setStatus("Enter the owner token from your .env first."); return; }
   try { localStorage.setItem("voiceagentme.token", token); } catch (_) {}
   $("call").disabled = true;
   setStatus("Starting microphone...");
@@ -163,24 +163,30 @@ async function startCall() {
   ws = new WebSocket(`${scheme}://${location.host}/bridge/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "start", token, channel: "web", sample_rate: RATE, test_tier: $("tier").value }));
+    ws.send(JSON.stringify({ type: "start", v: 1, token, channel: "web", sample_rate: RATE, test_tier: $("tier").value }));
     capture.port.onmessage = (e) => {
       $("level").style.width = `${Math.min(100, e.data.peak * 140)}%`;
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data.pcm);
     };
-    setStatus("Connected. Say hello.", true);
+    setStatus("Connecting...");
     setButton(true);
   };
+  let problem = "";
   ws.onmessage = (e) => {
     if (typeof e.data === "string") {
       const msg = JSON.parse(e.data);
+      if (msg.type === "ready") setStatus("Connected. Say hello.", true);
       if (msg.type === "clear") playback.port.postMessage("clear");
-      if (msg.type === "end") setStatus("The agent hung up.");
+      if (msg.type === "error") { problem = msg.message; setStatus(`Problem: ${msg.message}`); }
+      if (msg.type === "end" && !problem) setStatus("The agent hung up.");
       return;
     }
     playback.port.postMessage(e.data, [e.data]);
   };
-  ws.onclose = (e) => endCall(e.code === 1008 ? `Refused: ${e.reason || "check the token"}` : "Call ended.");
+  ws.onclose = (e) => {
+    if (e.code === 1008) endCall(`Refused: ${e.reason || "check the token"}`);
+    else endCall(problem ? `Call ended. Problem: ${problem}` : "Call ended.");
+  };
 }
 
 function endCall(message) {

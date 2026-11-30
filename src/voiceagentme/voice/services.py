@@ -9,15 +9,13 @@ from __future__ import annotations
 
 import os
 
-import anthropic
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 
+from .. import claude
 from ..config import ConfigError, Settings, STTConfig, TTSConfig, env
-
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class PersonaLLMService(AnthropicLLMService):
@@ -26,7 +24,10 @@ class PersonaLLMService(AnthropicLLMService):
     If Claude declines a turn, the API re-runs it on a fallback model inside the same
     request, so the caller hears an answer instead of silence. Pipecat sets `betas`
     right before each streaming request (after applying settings.extra), so the
-    fallback beta is added at that last step instead.
+    fallback is asked for at that last step instead.
+
+    That step is a method Pipecat doesn't promise to keep. tests/test_claude.py runs this
+    class against Pipecat itself and fails if the request stops carrying the fallback.
     """
 
     def __init__(self, *, refusal_fallback: bool, **kwargs):
@@ -34,9 +35,7 @@ class PersonaLLMService(AnthropicLLMService):
         self._refusal_fallback = refusal_fallback
 
     async def _create_message_stream(self, api_call, params):
-        if self._refusal_fallback:
-            params = {**params, "betas": [*params.get("betas", []), FALLBACK_BETA], "fallbacks": "default"}
-        return await super()._create_message_stream(api_call, params)
+        return await super()._create_message_stream(api_call, claude.with_fallbacks(params, self._refusal_fallback))
 
 
 def make_llm(settings: Settings, system_prompt: str) -> PersonaLLMService:
@@ -44,7 +43,7 @@ def make_llm(settings: Settings, system_prompt: str) -> PersonaLLMService:
     return PersonaLLMService(
         # A zero-argument client resolves ANTHROPIC_API_KEY or an `ant auth login` profile.
         api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-        client=anthropic.AsyncAnthropic(),
+        client=claude.live_client(),
         refusal_fallback=llm.refusal_fallback,
         settings=AnthropicLLMService.Settings(
             model=llm.model,
