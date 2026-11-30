@@ -333,6 +333,28 @@ def test_a_voice_chat_carries_on_and_tells_you(settings, monkeypatch, pushed):
     assert pushed == []  # and you were there: no need to notify you
 
 
+# --- counting failures ------------------------------------------------------------------------
+
+
+async def test_a_failure_right_after_a_recovery_still_counts(settings):
+    """Several errors from one failure count once. A failure after the service has worked
+    again is a new one, even a moment later."""
+    from types import SimpleNamespace
+
+    session = SimpleNamespace(id="c1", greeting=GREETING, failure=None, fail=lambda reason: None)
+    hear, think, speak = object(), object(), object()
+    health = health_module.CallHealth(session, CALL.trouble(settings), hear=hear, think=think, speak=speak)
+
+    health._failed(health_module.SPEAK)
+    health._failed(health_module.SPEAK)  # the same failure, reported twice
+    assert health._failures[health_module.SPEAK] == 1
+    health._works(health_module.SPEAK)  # sound came out
+    assert health._failures[health_module.SPEAK] == 0
+    health._failed(health_module.SPEAK)  # and then it broke again straight away
+    assert health._failures[health_module.SPEAK] == 1
+    health.close()
+
+
 # --- what each conversation type asks for ---------------------------------------------------
 
 

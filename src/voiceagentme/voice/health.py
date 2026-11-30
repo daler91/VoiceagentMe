@@ -215,6 +215,8 @@ class CallHealth(BaseObserver):
 
     def _works(self, part: str) -> None:
         self._failures[part] = 0
+        # Whatever fails after this is a new failure, however soon it comes.
+        self._failed_at.pop(part, None)
         self._stop_waiting(part)
 
     # --- deciding ------------------------------------------------------------------------
