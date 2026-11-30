@@ -152,11 +152,11 @@ something private to a spoofer.
 
 | Piece | Code | Data |
 |---|---|---|
-| Status | `agent/status.py` | the database, `data/voiceagentme.db` |
-| Calendar | `agent/calendar.py` | `.cache/calendar/` (last good copy) |
-| Calls and messages | `agent/records.py` | the database, plus a Markdown copy in `data/calls/` |
-| Memory | `agent/memory.py` | nothing of its own: it reads the call log |
-| Code word | `agent/tools/code_word.py`, `agent/live.py` | `CODE_WORD` in `.env` |
+| Status | `agent/live/status.py` | the database, `data/voiceagentme.db` |
+| Calendar | `agent/live/calendar.py` | `.cache/calendar/` (last good copy) |
+| Calls and messages | `agent/after/records.py` | the database, plus a Markdown copy in `data/calls/` |
+| Memory | `agent/live/memory.py` | nothing of its own: it reads the call log |
+| Code word | `agent/tools/code_word.py`, `agent/live/code_word.py` | `CODE_WORD` in `.env` |
 | Owner API | `channels/owner.py` | |
 
 Everything in the database goes through one module, `storage.py`. To back up your status,

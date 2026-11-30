@@ -10,8 +10,8 @@ from voiceagentme.agent import (
     simulated_caller,
     transcript_from_messages,
 )
+from voiceagentme.agent.after import Notifier
 from voiceagentme.agent.callers import ContactsFile, normalize_phone
-from voiceagentme.agent.notify import Notifier
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import KnowledgeBase, Tier
 
@@ -182,7 +182,7 @@ def capture_pushes(monkeypatch) -> list[tuple[str, str]]:
 
 
 def test_a_problem_is_reported_once_until_it_has_been_quiet_a_while(settings, monkeypatch):
-    from voiceagentme.agent import notify
+    from voiceagentme.agent.after import notify
 
     pushed = capture_pushes(monkeypatch)
     clock = [1000.0]

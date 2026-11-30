@@ -24,9 +24,9 @@ from test_channels import AUTH_TOKEN, BASE, sign  # noqa: E402
 from voice_fakes import Brain, Ear, Line, Voice  # noqa: E402
 
 from voiceagentme.agent import ContactBook  # noqa: E402
+from voiceagentme.agent.after import Notifier  # noqa: E402
 from voiceagentme.agent.database import open_store  # noqa: E402
-from voiceagentme.agent.memory import CallMemory  # noqa: E402
-from voiceagentme.agent.notify import Notifier  # noqa: E402
+from voiceagentme.agent.live.memory import CallMemory  # noqa: E402
 from voiceagentme.channels import server as server_module  # noqa: E402
 from voiceagentme.channels.twilio import PhoneSerializer, _length  # noqa: E402
 from voiceagentme.config import Settings  # noqa: E402

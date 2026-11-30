@@ -1,6 +1,6 @@
 """After a call: an optional summary, the call log entry, and push notifications.
 
-The record itself is the call log's job (agent/records.py). Push notifications go to
+The record itself is the call log's job (records.py). Push notifications go to
 notify.webhook_url. Discord and Slack incoming-webhook URLs and ntfy.sh topic URLs are
 recognized; anything else gets a generic JSON body.
 
@@ -20,11 +20,11 @@ from pathlib import Path
 
 from loguru import logger
 
-from ..config import Settings
+from ... import claude
+from ...config import Settings
+from ..session import CallSession, TakenMessage
 from .records import CallLog, title
-from .session import CallSession, TakenMessage
 
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # How long the same problem stays quiet after you've been told about it once.
 PROBLEM_QUIET_SECONDS = 15 * 60
 
@@ -78,29 +78,21 @@ class Notifier:
 
     def _summarize(self, session: CallSession) -> str | None:
         try:
-            import anthropic
-
-            client = anthropic.Anthropic()
             owner = self.settings.owner.first_name
             transcript = "\n".join(f"{role}: {text}" for role, text in session.transcript)
             messages = "\n".join(f"- ({m.urgency}) {m.caller_name}: {m.message}" for m in session.messages)
             content = f"Caller: {session.caller.display}\n\nTranscript:\n{transcript}"
             if messages:
                 content += f"\n\nMessages taken:\n{messages}"
-            kwargs = {}
-            if self.settings.llm.refusal_fallback:
-                kwargs = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
-            response = client.beta.messages.create(
-                model=self.settings.llm.model,
-                max_tokens=2048,
-                system=SUMMARY_PROMPT.format(owner=owner),
-                messages=[{"role": "user", "content": content}],
-                output_config={"effort": "low"},
-                **kwargs,
-            )
-            if response.stop_reason == "refusal":
-                return None
-            return "".join(b.text for b in response.content if b.type == "text").strip() or None
+            request = {
+                "model": self.settings.llm.model,
+                "max_tokens": 2048,
+                "system": SUMMARY_PROMPT.format(owner=owner),
+                "messages": [{"role": "user", "content": content}],
+                "output_config": {"effort": "low"},
+            }
+            response = claude.client().beta.messages.create(**claude.with_fallbacks(request, self.settings.llm.refusal_fallback))
+            return None if claude.refused(response) else claude.text_of(response) or None
         except Exception as e:  # a summary is nice to have; never lose the record over it
             logger.warning(f"Couldn't summarize call {session.id}: {e}")
             return None

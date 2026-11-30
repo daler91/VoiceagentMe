@@ -14,11 +14,11 @@ from voiceagentme.agent import (
     ContactBook,
     simulated_caller,
 )
-from voiceagentme.agent.calendar import CalendarSource
+from voiceagentme.agent.after import Notifier
 from voiceagentme.agent.callers import ContactsFile, voice_chat_caller
 from voiceagentme.agent.live import LiveContext, code_word_matches, redact_code_word
-from voiceagentme.agent.notify import Notifier
-from voiceagentme.agent.status import StatusBoard
+from voiceagentme.agent.live.calendar import CalendarSource
+from voiceagentme.agent.live.status import StatusBoard
 from voiceagentme.agent.timefmt import parse_duration, parse_until, zone
 from voiceagentme.agent.tools import TAKE_MESSAGE
 from voiceagentme.config import Settings

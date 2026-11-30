@@ -12,7 +12,12 @@ agent/      the persona              caller → tier, conversation types, tools,
 knowledge/  what it knows about you  documents → sections + tiers → chunks, index, profiles
 
 storage.py  what it has to remember  one SQLite database, used by agent/ and nothing above it
+claude.py   how Claude is asked      what every request shares; used wherever Claude is called
 ```
+
+Inside `agent/`, the two parts that aren't about a conversation in progress have their own
+packages: `live/` (what's true right now: status, calendar, memory of past calls, the code
+word) and `after/` (once it's over: the call log, the summary, your notification).
 
 `knowledge` and `agent` have no real-time dependencies. That's why `voiceagentme chat` works
 with only an Anthropic key, and why most of the logic is tested offline.
@@ -67,7 +72,7 @@ Adding either is covered in [extending.md](extending.md).
      profile + notes (or a table of contents). Both depend only on the type, the tier, and
      your setup, so they're byte-identical across calls and cacheable.
    - the **call context**: caller, access level, per-person instructions, local time, whether
-     transfer is available, plus live context (`agent/live.py`): your status line, your
+     transfer is available, plus live context (`agent/live/`): your status line, your
      schedule, and the caller's recent calls and open messages, each filtered by tier. Sent
      as the first user message, after the cache breakpoint.
    - the **greeting**, from templates in the config.
@@ -87,7 +92,7 @@ Adding either is covered in [extending.md](extending.md).
    `end_call` speaks a goodbye and ends the pipeline gracefully. `transfer_call` speaks a line,
    ends the stream, and Twilio's `<Connect action>` callback dials your real number.
    `lookup_about_me` searches your notes (retrieval mode only).
-6. **After** (`agent/notify.py`, `agent/records.py`). The transcript comes from the
+6. **After** (`agent/after/`). The transcript comes from the
    conversation context, with the code word redacted. The call goes into the call log,
    optionally with a short summary from Claude: one entry in the database, and a Markdown
    copy in `data/calls/` for reading. A push notification goes to your webhook.
@@ -99,7 +104,7 @@ your status lines, every call with what was said, and the messages people left. 
 server and the command line use it at the same time.
 
 - **One record, several readers.** A call is saved once. Your messages list, what the agent
-  is told about a caller's earlier calls (`agent/memory.py`), `voiceagentme calls --search`,
+  is told about a caller's earlier calls (`agent/live/memory.py`), `voiceagentme calls --search`,
   and anything added later (a dashboard, retention rules) are queries over the same rows.
 - **Only `storage.py` knows SQL.** The rest of the app passes plain `Call`, `Message` and
   `StatusRow` objects, so the layout can change in one place. Changes are numbered steps
@@ -129,7 +134,7 @@ is the guide for running it):
 - **The channel decides what the caller gets instead.** The phone channel answers Twilio's
   "the stream ended, now what?" with voicemail, which Twilio records without any help from
   the server's providers. The bridge sends its client an `error` message.
-- **The agent layer tells you** (`agent/notify.py`): the reason is in the call record and
+- **The agent layer tells you** (`agent/after/notify.py`): the reason is in the call record and
   the notification, and repeats of one problem are held back so an outage is one message.
 
 Before any of that, `checks.py` refuses to start a server that couldn't hold a call at all.
@@ -176,6 +181,13 @@ the expensive part stable:
 The text chat does the same with an explicit system breakpoint plus automatic caching for
 the conversation, and prints `cached` token counts so you can verify it.
 
+Four places call Claude: live calls, the text chat, the after-call summary, and profile
+distilling. What they have to agree on (how the client is made, how long a live request
+may take, how refusal fallbacks are asked for, how the cache is marked) is in `claude.py`,
+once. The live-call route adds the fallback through a Pipecat method that isn't part of
+its public interface; `tests/test_claude.py` runs that route against Pipecat itself, so an
+upgrade that changes it fails a test instead of a call.
+
 ## Context strategy per tier
 
 `KnowledgeBase.view(tier)` decides once per tier:
@@ -200,7 +212,8 @@ from a characters-per-token estimate otherwise.
 | Add a kind of conversation (voicemail box, outbound call, meeting) | One `Conversation` subclass in `agent/conversations/`. See [extending.md](extending.md) |
 | Change how turns are taken | A strategy in `voice/turns.py`, selected from the type's `Listening` policy |
 | Semantic search | Replace `knowledge/search.py: BM25Index` with an embedding index of the same shape |
-| Different notification targets | `agent/notify.py: Notifier._push` |
-| Do something with past calls (a dashboard, an export, retention rules) | A query in `storage.py`, offered through `agent/records.py: CallLog` |
+| Change how Claude is called everywhere (a timeout, a beta, a fallback) | `claude.py` |
+| Different notification targets | `agent/after/notify.py: Notifier._push` |
+| Do something with past calls (a dashboard, an export, retention rules) | A query in `storage.py`, offered through `agent/after/records.py: CallLog` |
 | Change what a failing call does | The type's `trouble()`, the wording under `trouble:` and `phone.voicemail:` in `config/agent.yaml`, or what your channel does with `session.failure` |
 | Change how it talks | The persona in `agent/conversations/call.py` or `voice_chat.py`, the shared rules in `agent/prompt.py`, `config/agent.yaml` greetings, and the "How I talk" section of your notes |

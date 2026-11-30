@@ -18,13 +18,12 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from ..config import Settings
-from ..storage import Call, Message, OpenMessage, StorageError, Store
-from .database import open_store
-from .memory import worth_remembering
+from ...config import Settings
+from ...storage import Call, Message, OpenMessage, StorageError, Store
+from ..database import open_store
 
 if TYPE_CHECKING:
-    from .session import CallSession
+    from ..session import CallSession
 
 
 class CallLog:
@@ -104,6 +103,14 @@ class CallLog:
     def mark_done(self, ids: list[str] | None = None) -> int:
         """Mark messages handled. `ids=None` marks every open message."""
         return self.store.mark_done(ids)
+
+
+def worth_remembering(session: CallSession) -> bool:
+    """Whether a conversation becomes part of what the agent is told about this caller
+    next time (agent/live/memory.py reads it back)."""
+    if not session.caller.key:
+        return False  # nobody to file it under: a blocked number, a group, a test call
+    return session.caller.contact_tier is not None or bool(session.messages)
 
 
 def describe(session: CallSession, summary: str | None, *, remembered: bool) -> Call:

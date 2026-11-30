@@ -1,7 +1,7 @@
 """Memory across calls: what the agent is told about its earlier calls with this person.
 
-Nothing is stored here. It's a reading of the call log (agent/records.py): a caller's
-recent calls with what each was about, and the messages they left that you haven't dealt
+Nothing is stored here. It's a reading of the call log (agent/after/records.py), which
+marks the calls worth remembering as it saves them: a caller's recent calls with what each was about, and the messages they left that you haven't dealt
 with yet, so the agent can say "I got your message, I haven't gotten to it yet".
 
 Contacts are known by name, so a phone call and a Discord call from the same person are
@@ -15,21 +15,10 @@ the owner API.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from ..storage import Call, Store
-from .timefmt import day_name, upper_first, when
-
-if TYPE_CHECKING:
-    from .session import CallSession
-
-
-def worth_remembering(session: CallSession) -> bool:
-    """Whether a conversation becomes part of what the agent knows about this caller."""
-    if not session.caller.key:
-        return False  # nobody to file it under: a blocked number, a group, a test call
-    return session.caller.contact_tier is not None or bool(session.messages)
+from ...storage import Call, Store
+from ..timefmt import day_name, upper_first, when
 
 
 class CallMemory:

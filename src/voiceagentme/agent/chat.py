@@ -18,23 +18,21 @@ import sys
 
 from loguru import logger
 
+from .. import claude
 from ..config import Settings
 from .session import CallSession, transcript_from_messages
 from .tools import ToolOutcome
 
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 DIM = "\033[2m"
 RESET = "\033[0m"
 
 
 class TextChat:
     def __init__(self, settings: Settings, session: CallSession, *, show_usage: bool = True):
-        import anthropic
-
         self.settings = settings
         self.session = session
         self.show_usage = show_usage
-        self.client = anthropic.Anthropic()
+        self.client = claude.client()
         # The same opening a voice conversation has: the context, then whatever the agent
         # said first (a greeting on a call; usually nothing in a voice chat).
         self.messages: list[dict] = [{"role": "user", "content": session.call_context}]
@@ -71,23 +69,18 @@ class TextChat:
 
     def _request_kwargs(self) -> dict:
         llm = self.settings.llm
-        cache: dict = {"type": "ephemeral"}
-        if llm.cache_ttl == "1h":
-            cache["ttl"] = "1h"
         kwargs: dict = {
             "model": llm.model,
             "max_tokens": llm.max_tokens,
             # Static persona prompt with its own breakpoint; the top-level cache_control
             # below caches the growing conversation after it.
-            "system": [{"type": "text", "text": self.session.system_prompt, "cache_control": cache}],
+            "system": [{"type": "text", "text": self.session.system_prompt, "cache_control": claude.cache_point(llm.cache_ttl)}],
             "tools": [t.anthropic(eager_input_streaming=True) for t in self.session.tools],
             "messages": self.messages,
             "output_config": {"effort": llm.effort},
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": claude.cache_point(),
         }
-        if llm.refusal_fallback:
-            kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
-        return kwargs
+        return claude.with_fallbacks(kwargs, llm.refusal_fallback)
 
     def _respond(self) -> bool:
         """Run the model (and any tools) until it finishes its turn. True = conversation over."""

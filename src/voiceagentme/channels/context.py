@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from functools import partial
 
+from ..agent.after import Notifier
 from ..agent.callers import ContactBook
 from ..agent.live import LiveContext
-from ..agent.notify import Notifier
 from ..agent.tools.base import run_in_background
 from ..config import Settings
 from ..knowledge.store import KnowledgeProvider

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 
+from .. import claude
 from .chunking import Chunk, chunk_sections, estimate_tokens
 from .distill import distill_profiles, profile_key, tier_blocks
 from .loaders import SourceDocument, iter_source_files, load_documents
@@ -173,9 +174,7 @@ def ingest(settings: Settings, *, distill: bool = True, count_tokens: bool = Tru
     if not kb.documents or not (distill or count_tokens):
         return kb
 
-    import anthropic
-
-    client = anthropic.Anthropic()
+    client = claude.client()
     if count_tokens:
         model = settings.llm.model
         for tier in CALLER_TIERS:

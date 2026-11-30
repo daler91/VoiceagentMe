@@ -17,11 +17,11 @@ from collections.abc import Callable
 
 from loguru import logger
 
+from .. import claude
 from .tiers import CALLER_TIERS, Tier
 
 # Bump when the prompt below changes, so cached profiles are regenerated.
 DISTILL_VERSION = "1"
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 SYSTEM_PROMPT = """\
 You write the self-knowledge briefing for a voice agent that answers phone and Discord \
@@ -117,26 +117,23 @@ def _previous(tier: Tier) -> Tier:
 def _distill_one(blocks: list[str], *, owner: str, model: str, effort: str, client, use_fallbacks: bool) -> str:
     content = [
         # A breakpoint after each tier's block: the next tier's request shares this prefix.
-        {"type": "text", "text": f"<notes>\n{block}\n</notes>", "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": f"<notes>\n{block}\n</notes>", "cache_control": claude.cache_point()}
         for block in blocks
     ]
     content.append({"type": "text", "text": INSTRUCTIONS.format(owner=owner)})
-    kwargs = {}
-    if use_fallbacks:
-        kwargs = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
+    request = {
+        "model": model,
+        "max_tokens": 32000,
+        "system": SYSTEM_PROMPT.format(owner=owner),
+        "messages": [{"role": "user", "content": content}],
+        "output_config": {"effort": effort},
+    }
     # Streaming keeps long inputs (large documents) clear of HTTP timeouts.
-    with client.beta.messages.stream(
-        model=model,
-        max_tokens=32000,
-        system=SYSTEM_PROMPT.format(owner=owner),
-        messages=[{"role": "user", "content": content}],
-        output_config={"effort": effort},
-        **kwargs,
-    ) as stream:
+    with client.beta.messages.stream(**claude.with_fallbacks(request, use_fallbacks)) as stream:
         message = stream.get_final_message()
-    if message.stop_reason == "refusal":
+    if claude.refused(message):
         raise RuntimeError("Claude declined to distill these notes. Try --no-distill, or review the notes.")
-    text = "".join(block.text for block in message.content if block.type == "text").strip()
+    text = claude.text_of(message)
     if message.stop_reason == "max_tokens":
         logger.warning("Profile was cut off at max_tokens; it may be incomplete.")
     usage = message.usage

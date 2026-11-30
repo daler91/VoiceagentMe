@@ -23,7 +23,7 @@ from .tools import TakenMessage, Tool, ToolError, ToolOutcome
 from .tools.base import run_in_background
 
 if TYPE_CHECKING:
-    from .notify import Notifier
+    from .after import Notifier
 
 RETRIEVED_TAG = "<retrieved_notes>"
 

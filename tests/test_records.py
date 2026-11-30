@@ -16,10 +16,10 @@ from voiceagentme.agent import (
     Notifier,
     simulated_caller,
 )
+from voiceagentme.agent.after.records import render
 from voiceagentme.agent.callers import ContactsFile
 from voiceagentme.agent.database import open_store
 from voiceagentme.agent.live import LiveContext
-from voiceagentme.agent.records import render
 from voiceagentme.cli import main
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import KnowledgeBase, Tier

@@ -170,10 +170,12 @@ me/                         your context documents (gitignored except README + e
 src/voiceagentme/
   knowledge/                load docs, split sections, tiers, chunk, BM25 search, distill, cache
   storage.py                the one database: status, calls, what was said, messages
-  agent/                    callers & tiers, call session, call log, text chat,
-                            live context: status, calendar, memory, code word
+  claude.py                 what every request to Claude has in common
+  agent/                    callers & tiers, one conversation's session, text chat
     conversations/          one module per kind of conversation (call, voice chat): prompt, tools, manners
     tools/                  one module per thing the agent can do; chat and voice both run them from here
+    live/                   what's true right now: status, calendar, memory of past calls, code word
+    after/                  once a call is over: the call log, the summary, your notification
   voice/                    Pipecat pipeline: VAD → STT → Claude → TTS, barge-in, prewarm, turn-taking
   voice/health.py           notices a failing speech provider or Claude mid-call and acts on it
   channels/                 FastAPI server: Twilio webhooks + media stream + voicemail fallback,

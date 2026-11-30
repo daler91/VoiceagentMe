@@ -17,9 +17,9 @@ from voiceagentme.agent import (
     ContactBook,
     simulated_caller,
 )
+from voiceagentme.agent.after import Notifier
 from voiceagentme.agent.callers import ContactsFile, voice_chat_caller
 from voiceagentme.agent.chat import TextChat
-from voiceagentme.agent.notify import Notifier
 from voiceagentme.agent.prompt import core_rules
 from voiceagentme.config import Settings
 from voiceagentme.knowledge import CALLER_TIERS, KnowledgeBase, Tier

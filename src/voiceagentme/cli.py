@@ -146,9 +146,9 @@ def cmd_inspect(args, settings: Settings) -> None:
 
 
 def cmd_chat(args, settings: Settings) -> None:
+    from .agent.after import Notifier
     from .agent.callers import ContactBook
     from .agent.chat import main_loop
-    from .agent.notify import Notifier
     from .agent.session import CallSession
     from .knowledge.store import KnowledgeBase
 
@@ -284,7 +284,7 @@ def _one_call(log, wanted: str):
 
 
 def _call_log(settings: Settings):
-    from .agent.records import CallLog
+    from .agent.after import CallLog
     from .agent.timefmt import zone
 
     return CallLog(settings), zone(settings.owner.timezone)
